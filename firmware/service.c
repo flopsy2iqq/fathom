@@ -60,8 +60,8 @@ static u32 newest(u32 *sequence)
 }
 static u32 save(void)
 {
-    if (!shared->installed) return SAVE_RAM_ONLY;
     u32 sequence, to = newest(&sequence) == STORE_A ? STORE_B : STORE_A;
+    if (!shared->installed) return SAVE_RAM_ONLY; /* a trial tests the reader and writes nothing */
     if (!++sequence) sequence = 1;
     store->magic = FATHOM_MAGIC;
     store->size = sizeof(Store);
