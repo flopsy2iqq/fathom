@@ -61,7 +61,7 @@ Fathom now runs from the DAC's memory. Unplug the DAC and the stock firmware is 
 An installed Fathom starts by itself on any computer or phone. Open **Firmware** on the page and follow the steps: restart for updating, save a backup, install, restart.
 
 > [!WARNING]
-> Installing changes permanent memory. If the cable comes out during the few seconds of writing, the DAC stops working until you restore it. In the worst case it may not start again. This is not a TRN product.
+> Installing changes permanent memory. If the cable comes out during the few seconds of writing, the DAC stops working until you restore it. In the worst case it may not start again. So far, installation and removal have been tested on one DAC. This is not a TRN product.
 
 What the installer does to keep that risk small:
 
@@ -74,7 +74,7 @@ What the installer does to keep that risk small:
 | Situation | What to do |
 | --- | --- |
 | You only tried it | Unplug the DAC |
-| Installed, and you want stock once | Hold **Play** while you plug in the DAC |
+| Installed, and you want stock once, or the DAC does not show up at all | Hold **Play** while you plug in the DAC |
 | Installed, and you want stock for good | **Firmware**, restart for updating, save a backup, then **Remove Fathom**. The stock code returns byte for byte |
 | You also want your old stock settings | **Restore from a backup** with the file you saved |
 | The DAC shows up as `USB20` by itself | Its code is damaged and it has entered recovery mode. Connect it on the page, read the flash in step 2 and restore your backup |
