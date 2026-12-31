@@ -656,5 +656,5 @@ if (navigator.hid) {
     if (device) await attach(device)
   }))
 }
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js')
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { /* works without it */ })
 export { state }
