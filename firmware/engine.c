@@ -14,7 +14,8 @@
 typedef struct { float a1, a2, a3, m0, m1, m2; } Filter;
 typedef struct { float s1, s2; } Memory;
 typedef struct {
-    u32 hz, count, look;
+    u32 hz, count, look, active;  /* active: bit per section in use */
+    u8 slot[SECTIONS];            /* the section that each filter came from */
     Filter filter[SECTIONS], low, band, clean;
     float pre, post, mix[4], ceiling, release;
     float bass_max, bass_limit, bass_k, attack, decay;
@@ -35,7 +36,7 @@ static struct {
     int history[LOOKAHEAD];
     float delay[LOOKAHEAD][2];
     float work[BLOCK][2];
-    u32 hz, last, flat, bad;
+    u32 hz, last, flat, bad, active;
 } z;
 
 /* NaN from the host becomes lo. */
@@ -103,10 +104,15 @@ void engine_prepare(u32 hz, float bass_db)
     float rate = hz;
     /* Above 200 kHz five sections, the bass and the limiter run. The page shows this limit. */
     int fast = hz > 200000;
-    u32 limit = fast ? 5 : SECTIONS, n = 0;
+    u32 limit = fast ? 5 : SECTIONS, n = 0, active = 0;
     for (u32 i = 0; i < SECTIONS && i < p->count; i++)
-        if (p->section[i].type - 1 < SEC_NOTCH && n < limit) design(&b->filter[n++], &p->section[i], rate);
+        if (p->section[i].type - 1 < SEC_NOTCH && n < limit) {
+            design(&b->filter[n], &p->section[i], rate);
+            b->slot[n++] = i;
+            active |= 1u << i;
+        }
     b->count = n;
+    b->active = active;
     b->look = hz < 8000 ? 8 : hz < 170000 ? hz / 667 : LOOKAHEAD - 1;
     b->pre = clampf(p->pre, 0, 4);
     b->post = clampf(p->post, 0, 4);
@@ -131,6 +137,7 @@ void engine_prepare(u32 hz, float bass_db)
     b->cross_a = clampf(6.2831853f * p->cross_hz / rate, 0, .5f);
     b->glide = step_rate(15, rate);
     b->hz = hz;
+    __asm__ volatile("" ::: "memory"); /* the interrupt must find a complete bank */
     bank = b;
 }
 
@@ -162,8 +169,18 @@ static void equalize(float (*x)[2], u32 n, const Filter *f, Memory *m)
    bass below bass_limit, so quiet music gets the full boost and loud music does not distort. */
 static void deepen(float (*x)[2], u32 n, const Bank *b)
 {
+    /* Whatever is out of use forgets its state. It would come back as a thump out of silence. */
     int harmonics = b->harm2 + b->harm3 > 0;
-    if (b->bass_max <= 1.001f && !harmonics && z.bass_a < 1.001f) { shared->bass_now = 1; return; }
+    if (!harmonics) {
+        z.band = z.clean = (Memory){0, 0};
+        z.harm_env = 0;
+    }
+    if (b->bass_max <= 1.001f && !harmonics && z.bass_a < 1.001f) {
+        z.low[0] = z.low[1] = (Memory){0, 0};
+        z.bass_env = 0;
+        shared->bass_now = 1;
+        return;
+    }
     float want = b->bass_limit < z.bass_env * b->bass_max ? b->bass_limit / z.bass_env : b->bass_max;
     float a = z.bass_a, goal = rootf(want < 1 ? 1 : want);
     float move = clampf(b->glide * n, 0, 1), da = (goal - a) * move / n;
@@ -198,7 +215,7 @@ static void deepen(float (*x)[2], u32 n, const Bank *b)
 static void crossfeed(float (*x)[2], u32 n, const Bank *b)
 {
     float l = z.cross[0], r = z.cross[1], a = b->cross_a, c = b->cross;
-    if (c <= 0) return;
+    if (c <= 0) { z.cross[0] = z.cross[1] = 0; return; }
     for (; n; n--, x++) {
         l += a * (x[0][0] - l);
         r += a * (x[0][1] - r);
@@ -307,7 +324,13 @@ static void process(int32_t *data, u32 frames, u32 hz)
         x[i][1] = l * mix[2] + r * mix[3];
     }
     if (!flat) {
-        for (u32 i = 0; i < b->count; i++) equalize(x, frames, &b->filter[i], z.filter[i]);
+        u32 fresh = b->active & ~z.active;
+        z.active = b->active;
+        for (u32 i = 0; i < b->count; i++) {
+            u32 at = b->slot[i];
+            if (fresh >> at & 1) z.filter[at][0] = z.filter[at][1] = (Memory){0, 0};
+            equalize(x, frames, &b->filter[i], z.filter[at]);
+        }
         deepen(x, frames, b);
         crossfeed(x, frames, b);
     }

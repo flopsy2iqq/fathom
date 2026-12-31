@@ -213,6 +213,45 @@ def test_changes_do_not_click():
     return f"largest fourth difference {edge:.1e}"
 
 
+def test_silence_after_a_preset_switch():
+    """Filters that were out of use must not release what they held when they last ran."""
+    notes = []
+    for name, body, boost in (("peak", params([("peak", 30, 2, 12)]), 0), ("low shelf", params([("low", 60, 0.7, 12)]), 0),
+                              ("bass", params(harm2=0.5, cross_gain=0.4), 12)):
+        dac, loud = Dac(), tone(30, 0.5, 48000, 0.258)  # stops on a crest
+        loud[:, 1] *= 0.3
+        dac.start(body, 48000, boost)
+        dac.settle(48000)
+        dac.play(loud, 48000)
+        dac.update(params(), 48000)
+        dac.play(loud, 48000)
+        dac.play(np.zeros((144000, 2)), 48000, 240)
+        dac.update(body, 48000, boost)
+        peak = np.abs(dac.play(np.zeros((14400, 2)), 48000)).max()
+        assert peak < 10 ** (-90 / 20), (name, round(float(db(peak)), 1))
+        notes.append(f"{name} {db(peak):.0f}")
+    return " ".join(notes) + " dBFS"
+
+
+def test_switching_one_band_leaves_the_others_alone():
+    sections = [("peak", 1000, 1, 0), ("low", 40, 0.7, 12), ("peak", 6000, 2, -6)]
+    x = tone(40, 0.1, 48000, 0.3) + tone(6000, 0.05, 48000, 0.3)
+    results = []
+    for switch in (False, True):
+        dac, body = Dac(), bytearray(params(sections))
+        dac.start(bytes(body), 48000)
+        dac.settle(48000)
+        out = [dac.play(x, 48000)]
+        for kind in (17, 1):  # the 0 dB band goes off and on again
+            if switch:
+                struct.pack_into("<I", body, 112, kind)
+            dac.update(bytes(body), 48000)
+            out.append(dac.play(x, 48000))
+        results.append(np.concatenate(out))
+    worst = np.abs(results[0] - results[1]).max()
+    assert worst < 1e-6, worst
+
+
 def test_rate_change_mutes_until_prepared():
     dac = Dac()
     dac.start(params([("low", 100, 0.7, 12)]), 48000, 12)
