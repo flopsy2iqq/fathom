@@ -1,0 +1,64 @@
+# How it works
+
+Fathom is an overlay on stock firmware 0.6. The stock code keeps running USB, the converters, the volume and the buttons. Fathom replaces the equalizer and adds one step to the main loop.
+
+## The device
+
+- Andes RV32 core with an FPU at 360 MHz (measured against the USB packet interval)
+- Two CS43131 converters, one per channel
+- 256 KB of flash at `0x48000000`, 64 KB of instruction RAM at `0`, 256 KB of data RAM at `0x100000`
+- Audio arrives in 125 µs packets, 6 frames each at 48 kHz
+
+## Hooks
+
+| Address | Stock instruction | With Fathom |
+| --- | --- | --- |
+| `0x157c` | start of the ten-band equalizer | jump to `engine_block` |
+| `0x4cb8` | last function of the main loop | jump to `poll_entry`, which runs the service and returns to `0x4cbc` |
+
+The service writes the second jump itself after it has prepared the first set of coefficients.
+
+## Memory
+
+| Range | Use |
+| --- | --- |
+| `0x9380`–`0xbfff` | code, above the stock code in instruction RAM |
+| `0x122000` | shared page: identity, handshake, meters, parameters |
+| `0x123000` | presets and global settings (2832 bytes) |
+| `0x123c00`–`0x125fff` | engine state |
+| `0x126000`–`0x12dfff` | capture buffer, 4096 frames of input and output |
+
+[`firmware/fathom.h`](../firmware/fathom.h) defines every structure. The page packs the same layout in [`web/src/dsp.js`](../web/src/dsp.js).
+
+## Signal path
+
+`input gain and channel matrix → ten bands and subsonic filter → dynamic bass and overtones → crossfeed → limiter`
+
+- Filters are trapezoidal state variable filters (A. Simper). They stay accurate in single precision at 20 Hz and 384 kHz.
+- The bass is a low shelf whose gain moves between 0 dB and the chosen boost, so that the boosted bass stays below a set level.
+- The limiter looks 1.3 to 1.5 ms ahead at rates up to 192 kHz and 0.7 ms at 384 kHz. It averages the smallest gain needed inside that window, so it reaches the right gain before a peak leaves the delay.
+- Above 200 kHz the first five active filters, the bass and the limiter run.
+- A broken filter state (NaN or runaway) is replaced with silence and restarts the engine.
+
+## Protocol
+
+There are no new commands. The stock firmware has a memory report on HID report ID `0x4b`:
+
+```
+read   4b 80 00 n+4  address(4)              reply carries n bytes at offset 8, n <= 56
+write  4b 01 00 n+4  address(4)  data(n)     no reply
+```
+
+The stock firmware drops a report that arrives while it handles the previous one. Fathom's tools therefore read back every write and repeat what was lost. To change the sound, write the parameters at `0x122080`, then any new value to `commit` at `0x122010`. The DAC copies it to `applied` when the new coefficients are live.
+
+## Flash
+
+| Offset | Use |
+| --- | --- |
+| `0x14600` | 8 bytes: `lui t0,0x48020; jr t0` instead of the main loop hook |
+| `0x20000` | loader, then the code with its length and checksum |
+| `0x24000`, `0x25000` | two copies of the presets, written in turn |
+
+Stock 0.6 fills `0x1f170`–`0x36fff` with zeros. The loader first puts the stock instructions back into RAM. It then checks that Play is not held and that the checksum fits, copies the code and installs the main loop jump. In every other case plain stock firmware runs. The loader also adds Next and Previous Track to the HID descriptor in RAM, in place of an unused report.
+
+Writing goes through the converter chip's own boot ROM, which appears as `USB20` (`0666:0888`) after the stock command `4b 01 ff`. Any exception in the stock firmware ends in the same mode.

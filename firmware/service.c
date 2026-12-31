@@ -1,0 +1,270 @@
+/* Main-loop service: parameters, presets, buttons, status light, volume cap and storage. */
+#include "stock06.h"
+
+#define FLASH 0x48000000u
+#define STORE_A 0x24000u /* two copies in separate erase sectors */
+
+static struct {
+    u32 applied, hz, volume, bass_level, last, rest, ms;
+    u32 press, release, seen_press, seen_release, clicks, down_at, up_at, held;
+    u32 key_up_at, clip_seen, clip_until, khz;
+} s;
+
+static u32 digest(const u32 *p, u32 words)
+{
+    u32 h = 2166136261u;
+    while (words--) h = (h ^ *p++) * 16777619u;
+    return h;
+}
+static void copy(volatile u32 *to, const volatile u32 *from, u32 bytes)
+{
+    for (u32 i = 0; i < bytes / 4; i++) to[i] = from[i];
+}
+
+/* The same sequence of controller and ROM calls as the stock settings writer at 0x45f4. */
+static void write_sector(u32 offset, const void *from, u32 bytes)
+{
+    REG(0x20090000) |= 1u << 24;
+    while (!(REG(0x20090008) & 32)) {}
+    REG(0x20002020) = 1;
+    REG(0x20002000) |= 128;
+    for (u32 n = 100; n; n--) __asm__ volatile("nop");
+    ((void (*)(u32))0x82356)(0);
+    ((void (*)(u32, u32))0x8213c)(offset, bytes);
+    ((void (*)(u32, const void *, u32))0x82200)(offset, from, bytes);
+    ((void (*)(u32))0x8236e)(0);
+    REG(0x20090000) &= ~(1u << 24);
+}
+static int valid(const Store *p)
+{
+    return p->magic == FATHOM_MAGIC && p->size == sizeof(Store) && p->global.active < PRESETS &&
+           p->check == digest((const u32 *)&p->global, (sizeof(Store) - 16) / 4) + p->sequence;
+}
+static const Store *newest(void)
+{
+    const Store *a = (const Store *)(FLASH + STORE_A), *b = (const Store *)(FLASH + STORE_A + 4096);
+    if (!valid(a)) return valid(b) ? b : 0;
+    return valid(b) && (int)(b->sequence - a->sequence) > 0 ? b : a;
+}
+static u32 save(void)
+{
+    if (!shared->installed) return SAVE_RAM_ONLY;
+    const Store *old = newest();
+    store->magic = FATHOM_MAGIC;
+    store->size = sizeof(Store);
+    store->sequence = old ? old->sequence + 1 : 1;
+    store->check = digest((const u32 *)&store->global, (sizeof(Store) - 16) / 4) + store->sequence;
+    u32 to = old == (const Store *)(FLASH + STORE_A) ? STORE_A + 4096 : STORE_A;
+    write_sector(to, store, sizeof(Store));
+    const Store *now = newest();
+    return now == (const Store *)(FLASH + to) && now->check == store->check ? SAVE_OK : SAVE_FAILED;
+}
+static void load_preset(u32 i)
+{
+    if (i >= PRESETS || !store->preset[i].used) return;
+    store->global.active = shared->active = i;
+    copy((volatile u32 *)&shared->params, (const u32 *)&store->preset[i].params, sizeof(Params));
+    shared->commit++;
+}
+static void step_preset(int by)
+{
+    u32 i = store->global.active;
+    for (u32 n = 0; n < PRESETS; n++) {
+        i = (i + by) & (PRESETS - 1);
+        if (store->preset[i].used) { load_preset(i); return; }
+    }
+}
+
+static void on_press(u32 key) { (void)key; s.press++; }
+static void on_release(u32 key) { (void)key; s.release++; }
+static void tap(u32 bits)
+{
+    send_report(HID_REPORT, bits);
+    s.key_up_at = s.ms + 30;
+    if (!s.key_up_at) s.key_up_at = 1;
+}
+static void act(u32 action)
+{
+    switch (action) {
+    case ACT_PLAY: tap(4); break;
+    case ACT_NEXT: tap(16); break;
+    case ACT_PREVIOUS: tap(32); break;
+    case ACT_VOLUME_UP: tap(1); break;
+    case ACT_VOLUME_DOWN: tap(2); break;
+    case ACT_VOICE: tap(8); break;
+    case ACT_PRESET_NEXT: step_preset(1); break;
+    case ACT_PRESET_PREVIOUS: step_preset(-1); break;
+    case ACT_BYPASS: shared->bypass = !shared->bypass; break;
+    case ACT_MUTE: shared->mute = !shared->mute; break;
+    case ACT_BASS_LEVEL:
+        store->global.bass_level = store->global.bass_level ? store->global.bass_level - 1 : 2;
+        break;
+    }
+}
+/* One, two or three clicks, or a hold of 0.6 s. A single click fires at once when no action
+   is assigned to more clicks. */
+static void buttons(void)
+{
+    const u32 *action = store->global.action;
+    if (s.seen_press != s.press) {
+        s.seen_press = s.press;
+        s.down_at = s.ms;
+        s.held = 1;
+    }
+    if (s.held == 1 && s.ms - s.down_at >= 600 && action[3]) {
+        s.held = 2;
+        s.clicks = 0;
+        act(action[3]);
+    }
+    if (s.seen_release != s.release) {
+        s.seen_release = s.release;
+        if (s.held == 1) {
+            s.clicks++;
+            s.up_at = s.ms;
+        }
+        s.held = 0;
+    }
+    if (s.clicks && !s.held) {
+        u32 most = action[2] ? 3 : action[1] ? 2 : 1;
+        if (s.clicks >= most || s.ms - s.up_at >= 300) {
+            act(action[s.clicks > 3 ? 2 : s.clicks - 1]);
+            s.clicks = 0;
+        }
+    }
+    if (s.key_up_at && (int)(s.ms - s.key_up_at) >= 0) {
+        s.key_up_at = 0;
+        send_report(HID_REPORT, 0);
+    }
+}
+static void light(void)
+{
+    u32 mode = store->global.led_mode, colour = 0;
+    if (mode == LED_STOCK || mode > LED_CLIP) return;
+    if (mode != LED_OFF) colour = store->preset[store->global.active & (PRESETS - 1)].led & 7;
+    if (shared->bypass) colour = 0;
+    if (mode == LED_CLIP) {
+        if (shared->limiter_gain < .7f) s.clip_until = s.ms + 150;
+        if ((int)(s.clip_until - s.ms) > 0) colour = 1;
+    }
+    LED_RED = colour & 1 ? LED_ON : LED_OFF_LEVEL;
+    LED_GREEN = colour & 2 ? LED_ON : LED_OFF_LEVEL;
+    LED_BLUE = colour & 4 ? LED_ON : LED_OFF_LEVEL;
+}
+static void volume(void)
+{
+    u32 cap = store->global.volume_cap;
+    if (cap > 100) cap = 100;
+    int top = -(int)cap * 128;
+    if (VOLUME_MAX != top) VOLUME_MAX = top;
+    if (VOLUME_LEFT < cap || VOLUME_RIGHT < cap) {
+        if (VOLUME_LEFT < cap) VOLUME_LEFT = cap;
+        if (VOLUME_RIGHT < cap) VOLUME_RIGHT = cap;
+        VOLUME_CHANGED = 1;
+    }
+    shared->volume_code = VOLUME_LEFT;
+}
+static void clock(void)
+{
+    u32 now = cycles();
+    s.rest += now - s.last;
+    s.last = now;
+    while (s.rest >= s.khz) {
+        s.rest -= s.khz;
+        s.ms++;
+    }
+}
+static float bass_target(void)
+{
+    const volatile Params *p = &shared->params;
+    float db = p->bass_gain * (float)store->global.bass_level * .5f;
+    float extra = p->loud_slope * .5f * VOLUME_LEFT;
+    if (extra > p->loud_max) extra = p->loud_max;
+    return extra > 0 ? db + extra : db;
+}
+
+static void set_jump(u32 at, u32 target)
+{
+    u32 d = target - at;
+    REG(at) = 0x6f | (d & 0x100000) << 11 | (d & 0x7fe) << 20 | (d & 0x800) << 9 | (d & 0xff000);
+}
+static void defaults(void)
+{
+    Params *p = &store->preset[0].params;
+    for (u32 i = 0; i < sizeof(Store) / 4; i++) ((volatile u32 *)store)[i] = 0;
+    p->pre = p->post = p->mix[0] = p->mix[3] = p->flat_gain = 1;
+    p->ceiling = .966f;
+    p->release_ms = 120;
+    p->bass_hz = 100;
+    p->bass_k = 1.414f;
+    p->bass_limit = 1;
+    p->bass_attack_ms = 15;
+    p->bass_release_ms = 250;
+    p->harm_hz = 70;
+    p->cross_hz = 700;
+    store->preset[0].used = 1;
+    store->preset[0].led = 4;
+    store->preset[0].name[0] = 'F'; store->preset[0].name[1] = 'l';
+    store->preset[0].name[2] = 'a'; store->preset[0].name[3] = 't';
+    store->global.action[0] = ACT_PLAY;
+    store->global.bass_level = 2;
+}
+static void begin(void)
+{
+    extern u32 header[];
+    u32 installed = shared->installed == FATHOM_MAGIC;
+    for (u32 i = 0; i < sizeof(Shared) / 4; i++) ((volatile u32 *)shared)[i] = 0;
+    for (u32 i = 0; i < sizeof s / 4; i++) ((volatile u32 *)&s)[i] = 0;
+    shared->abi = FATHOM_ABI;
+    shared->version = header[1];
+    shared->installed = installed;
+    shared->sections_max = SECTIONS;
+    s.khz = core_frequency() / 1000;
+    if (!s.khz) s.khz = 1;
+    shared->core_khz = s.khz;
+    s.last = cycles();
+    engine_reset();
+    const Store *old = installed ? newest() : 0;
+    if (old) copy((volatile u32 *)store, (const u32 *)old, sizeof(Store));
+    else defaults();
+    load_preset(store->global.active);
+    s.bass_level = 99;
+    REG(PLAY_KEY + 12) = (u32)on_press;
+    REG(PLAY_KEY + 16) = (u32)on_release;
+    shared->magic = FATHOM_MAGIC;
+}
+static void unload(void)
+{
+    REG(EQ_ENTRY) = EQ_ORIGINAL;
+    REG(PLAY_KEY + 12) = 0x4800314c;
+    REG(PLAY_KEY + 16) = 0x480031ec;
+    VOLUME_MAX = 0;
+    REG(POLL_ENTRY) = POLL_ORIGINAL;
+    shared->magic = 0;
+}
+
+void service(void)
+{
+    if (shared->magic != FATHOM_MAGIC) begin();
+    clock();
+    if (shared->command) {
+        u32 command = shared->command;
+        if (command == CMD_SAVE) shared->save_status = save();
+        else if (command == CMD_LOAD_PRESET) load_preset(shared->argument);
+        shared->done++;
+        shared->command = 0;
+        if (command == CMD_UNLOAD) { unload(); return; }
+    }
+    volume();
+    u32 hz = PLAY_RATE, commit = shared->commit;
+    if (commit != s.applied || hz != s.hz || s.volume != VOLUME_LEFT || s.bass_level != store->global.bass_level) {
+        s.volume = VOLUME_LEFT;
+        s.bass_level = store->global.bass_level;
+        engine_prepare(hz, bass_target());
+        s.hz = hz;
+        s.applied = shared->applied = commit;
+        if (REG(EQ_ENTRY) == EQ_ORIGINAL) set_jump(EQ_ENTRY, (u32)engine_block);
+    }
+    if (!EQ_ENABLED) EQ_ENABLED = 1;
+    buttons();
+    light();
+}

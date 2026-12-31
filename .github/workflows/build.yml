@@ -1,0 +1,73 @@
+name: Build, test and publish
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  GCC: xpack-riscv-none-elf-gcc-14.2.0-3
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.13' }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Restore the compiler
+        id: gcc
+        uses: actions/cache@v4
+        with:
+          path: ~/gcc
+          key: ${{ env.GCC }}-linux-x64
+      - name: Download the compiler
+        if: steps.gcc.outputs.cache-hit != 'true'
+        run: |
+          base=https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v14.2.0-3
+          curl -sSfLO "$base/$GCC-linux-x64.tar.gz" -O "$base/$GCC-linux-x64.tar.gz.sha"
+          sha256sum -c "$GCC-linux-x64.tar.gz.sha"
+          mkdir -p ~/gcc && tar -xzf "$GCC-linux-x64.tar.gz" -C ~/gcc --strip-components=1
+          rm "$GCC-linux-x64.tar.gz"
+      - run: CROSS=~/gcc/bin/riscv-none-elf- sh build.sh
+      - run: pip install --quiet numpy==2.* unicorn==2.1.4
+      - name: Test the page and the firmware
+        run: |
+          node --test "web/test/*.test.js" > page.log 2>&1 & page=$!
+          python tests/run.py
+          wait $page || { cat page.log; exit 1; }
+          tail -9 page.log
+      - run: cd web/firmware && sha256sum *.bin | tee SHA256SUMS
+      - run: rm -r web/test
+      - uses: actions/upload-artifact@v4
+        with: { name: firmware, path: web/firmware }
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name == 'push'
+        with: { path: web }
+
+  pages:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions: { pages: write, id-token: write }
+    environment: { name: github-pages, url: '${{ steps.deploy.outputs.page_url }}' }
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: firmware }
+      - run: gh release create "$GITHUB_REF_NAME" *.bin SHA256SUMS --generate-notes
+        env: { GH_TOKEN: '${{ github.token }}', GH_REPO: '${{ github.repository }}' }

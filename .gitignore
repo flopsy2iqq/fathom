@@ -1,0 +1,13 @@
+# Dumps of vendor firmware and local research stay out of the repository.
+/private/
+/research/
+/docs/plan.md
+/docs/design.ru.md
+/web/firmware/
+*.bin
+*.elf
+*.o
+*.map
+*.pyc
+__pycache__/
+node_modules/
