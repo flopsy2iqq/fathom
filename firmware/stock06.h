@@ -21,6 +21,8 @@
 #define HID_REPORT 0x106494u
 #define core_frequency ((u32 (*)(void))0x41d8)
 #define send_report ((void (*)(u32, u32))0x7c7c)
+#define read_flash ((u32 (*)(u32 offset, u32 bytes, void *to))0x4720)
+#define EQ_MEMORY 0x11c894u         /* ten bands of ten words */
 
 #define LED_RED REG(0x20110084)
 #define LED_GREEN REG(0x2011000c)

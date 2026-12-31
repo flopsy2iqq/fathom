@@ -1,8 +1,11 @@
 /* Main-loop service: parameters, presets, buttons, status light, volume cap and storage. */
 #include "stock06.h"
 
-#define FLASH 0x48000000u
 #define STORE_A 0x24000u /* two copies in separate erase sectors */
+#define STORE_B 0x25000u
+#define HEAD 16u
+#define PART 256u
+_Static_assert((sizeof(Store) - HEAD) % PART == 0, "the store is checked in whole parts");
 
 static struct {
     u32 applied, hz, volume, bass_level, last, rest, ms;
@@ -10,10 +13,10 @@ static struct {
     u32 key_up_at, clip_seen, clip_until, khz;
 } s;
 
-static u32 digest(const u32 *p, u32 words)
+#define DIGEST_START 2166136261u
+static u32 digest(u32 h, const u32 *p, u32 bytes)
 {
-    u32 h = 2166136261u;
-    while (words--) h = (h ^ *p++) * 16777619u;
+    for (bytes /= 4; bytes; bytes--) h = (h ^ *p++) * 16777619u;
     return h;
 }
 static void copy(volatile u32 *to, const volatile u32 *from, u32 bytes)
@@ -35,29 +38,37 @@ static void write_sector(u32 offset, const void *from, u32 bytes)
     ((void (*)(u32))0x8236e)(0);
     REG(0x20090000) &= ~(1u << 24);
 }
-static int valid(const Store *p)
+/* Sequence number of an intact copy, or 0. Reads go through the stock reader, because the data
+   cache keeps old contents of the mapped flash after a write. */
+static u32 intact(u32 at)
 {
-    return p->magic == FATHOM_MAGIC && p->size == sizeof(Store) && p->global.active < PRESETS &&
-           p->check == digest((const u32 *)&p->global, (sizeof(Store) - 16) / 4) + p->sequence;
+    u32 head[HEAD / 4], part[PART / 4], h = DIGEST_START; /* magic, sequence, size, check */
+    read_flash(at, HEAD, head);
+    if (head[0] != FATHOM_MAGIC || head[2] != sizeof(Store)) return 0;
+    for (u32 i = HEAD; i < sizeof(Store); i += PART) {
+        read_flash(at + i, PART, part);
+        if (i == HEAD && part[0] >= PRESETS) return 0; /* global.active */
+        h = digest(h, part, PART);
+    }
+    return head[3] == h + head[1] ? head[1] : 0;
 }
-static const Store *newest(void)
+static u32 newest(u32 *sequence)
 {
-    const Store *a = (const Store *)(FLASH + STORE_A), *b = (const Store *)(FLASH + STORE_A + 4096);
-    if (!valid(a)) return valid(b) ? b : 0;
-    return valid(b) && (int)(b->sequence - a->sequence) > 0 ? b : a;
+    u32 a = intact(STORE_A), b = intact(STORE_B), second = b && (!a || (int)(b - a) > 0);
+    *sequence = second ? b : a;
+    return second ? STORE_B : a ? STORE_A : 0;
 }
 static u32 save(void)
 {
     if (!shared->installed) return SAVE_RAM_ONLY;
-    const Store *old = newest();
+    u32 sequence, to = newest(&sequence) == STORE_A ? STORE_B : STORE_A;
+    if (!++sequence) sequence = 1;
     store->magic = FATHOM_MAGIC;
     store->size = sizeof(Store);
-    store->sequence = old ? old->sequence + 1 : 1;
-    store->check = digest((const u32 *)&store->global, (sizeof(Store) - 16) / 4) + store->sequence;
-    u32 to = old == (const Store *)(FLASH + STORE_A) ? STORE_A + 4096 : STORE_A;
+    store->sequence = sequence;
+    store->check = digest(DIGEST_START, (const u32 *)&store->global, sizeof(Store) - HEAD) + sequence;
     write_sector(to, store, sizeof(Store));
-    const Store *now = newest();
-    return now == (const Store *)(FLASH + to) && now->check == store->check ? SAVE_OK : SAVE_FAILED;
+    return intact(to) == sequence ? SAVE_OK : SAVE_FAILED;
 }
 static void load_preset(u32 i)
 {
@@ -223,8 +234,8 @@ static void begin(void)
     shared->core_khz = s.khz;
     s.last = cycles();
     engine_reset();
-    const Store *old = installed ? newest() : 0;
-    if (old) copy((volatile u32 *)store, (const u32 *)old, sizeof(Store));
+    u32 sequence, from = installed ? newest(&sequence) : 0;
+    if (from) read_flash(from, sizeof(Store), store);
     else defaults();
     load_preset(store->global.active);
     s.bass_level = 99;
@@ -234,6 +245,7 @@ static void begin(void)
 }
 static void unload(void)
 {
+    for (u32 i = 0; i < 100; i++) REG(EQ_MEMORY + 4 * i) = 0; /* the stock filters start from silence */
     REG(EQ_ENTRY) = EQ_ORIGINAL;
     REG(PLAY_KEY + 12) = 0x4800314c;
     REG(PLAY_KEY + 16) = 0x480031ec;

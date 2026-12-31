@@ -18,16 +18,18 @@ class Player(Dac):
         super().__init__()
         for base, size in ((0x80000, 0x10000), (0x20000000, 0x200000), (0x48000000, 0x40000)):
             self.m.mem_map(base, size)
-        self.m.mem_write(0x48000000, flash or b"\xff" * 0x40000)
+        # The chip itself. What the core sees at 0x48000000 is cached, so it stays as it was at the start.
+        self.chip = bytearray(flash or b"\xff" * 0x40000)
+        self.m.mem_write(0x48000000, bytes(self.chip))
         self.write(0x20090008, 32)
-        for at in (0x82356, 0x8213C, 0x82200, 0x8236E, 0x7C7C, 0x4CBC):
+        for at in (0x82356, 0x8213C, 0x82200, 0x8236E, 0x4720, 0x7C7C, 0x4CBC):
             self.write(at, RET)
         self.m.mem_write(0x41D8, struct.pack("<3I", 0x02DC7537, 0xC0050513, RET))  # li a0,48000000; ret
         self.write(EQ_ENTRY, EQ_ORIGINAL)
         self.write(POLL_ENTRY, POLL_ORIGINAL)
         self.write(RATE, 48000)
         self.reports, self.erases, self.fail_after = [], [], None
-        for at in (0x8213C, 0x82200, 0x7C7C):
+        for at in (0x8213C, 0x82200, 0x4720, 0x7C7C):
             self.m.hook_add(UC_HOOK_CODE, self._stub, None, at, at)
         self.write(SHARED + 12, MAGIC if installed else 0)
         self.now = 0
@@ -41,10 +43,12 @@ class Player(Dac):
         elif at == 0x8213C:
             assert a[0] % 4096 == 0 and a[0] in (0x24000, 0x25000) and a[1] <= 4096
             self.erases.append(a[0])
-            m.mem_write(0x48000000 + a[0], b"\xff" * 4096)
+            self.chip[a[0]:a[0] + 4096] = b"\xff" * 4096
+        elif at == 0x4720:
+            m.mem_write(a[2], bytes(self.chip[a[0]:a[0] + a[1]]))
         else:
             data = bytes(m.mem_read(a[1], a[2]))[:self.fail_after]
-            m.mem_write(0x48000000 + a[0], data)
+            self.chip[a[0]:a[0] + len(data)] = data
 
     def run(self, ms=1, step=1):
         for _ in range(0, ms, step):
@@ -53,7 +57,7 @@ class Player(Dac):
             self.call("poll_entry")
 
     def flash(self):
-        return bytes(self.m.mem_read(0x48000000, 0x40000))
+        return bytes(self.chip)
 
     def actions(self, *four):
         self.m.mem_write(GLOBAL + 8, struct.pack("<4I", *four))
@@ -236,9 +240,26 @@ def test_power_loss_while_saving_keeps_the_older_copy():
         assert bytes(q.m.mem_read(STORE + 80 + PRESET_SIZE, 4)) == b"Old\0" and q.get("active") == 1
 
 
+def test_a_damaged_copy_is_not_loaded():
+    p = Player(installed=True)
+    p.put_preset(1, "Old", params(post=0.5))
+    p.command(3, 1)
+    p.command(1)
+    p.put_preset(1, "New", params(post=0.25))
+    p.command(1)
+    for at, name in ((0x25000 + 2831, b"Old\0"), (0x25000 + 16, b"Old\0"), (0x24000 + 700, b"New\0")):
+        p.chip[at] ^= 1
+        q = Player(installed=True, flash=p.flash())
+        assert bytes(q.m.mem_read(STORE + 80 + PRESET_SIZE, 4)) == name, hex(at)
+        p.chip[at] ^= 1
+
+
 def test_unload_restores_stock():
     p = Player()
+    p.m.mem_write(0x11C890, b"\x55" * 408)
     p.command(2)
+    # The stock filters start from silence, and nothing around their memory changes.
+    assert bytes(p.m.mem_read(0x11C890, 408)) == b"\x55" * 4 + bytes(400) + b"\x55" * 4
     assert p.read(EQ_ENTRY) == EQ_ORIGINAL and p.read(POLL_ENTRY) == POLL_ORIGINAL
     assert (p.read(KEY + 12), p.read(KEY + 16)) == (0x4800314C, 0x480031EC)
     assert p.get("magic") == 0
