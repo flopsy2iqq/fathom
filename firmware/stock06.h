@@ -21,6 +21,17 @@
 #define HID_REPORT 0x106494u
 #define core_frequency ((u32 (*)(void))0x41d8)
 #define send_report ((void (*)(u32, u32))0x7c7c)
+#define select_endpoint ((void (*)(u32))0x7994)
+#define endpoint_status ((u32 (*)(void))0x79e4) /* bit 0: the packet still waits for the computer */
+#define SELECTED_ENDPOINT BYTE(0x200d000e)
+#define HID_ENDPOINT 6u
+
+#define REQUEST_ENTRY 0x11b8u       /* main loop: jal 0x85d0 answers a control request */
+#define REQUEST_ORIGINAL 0x418070efu
+#define answer_request ((void (*)(u32, volatile u32 *, u32))0x85d0)
+#define LIGHT_ENTRY 0x430u          /* main loop, after our service: paints the status light */
+#define LIGHT_ORIGINAL 0x0011d7b7u  /* lui a5, 0x11d */
+#define LIGHT_DONE 0x44cu
 #define read_flash ((u32 (*)(u32 offset, u32 bytes, void *to))0x4720)
 #define FLASH_MAP 0x48000000u       /* the same flash as plain memory, through the cache */
 #define EQ_MEMORY 0x11c894u         /* ten bands of ten words */

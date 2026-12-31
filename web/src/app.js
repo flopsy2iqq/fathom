@@ -278,7 +278,7 @@ async function file(path) {
 }
 function demoBlob() {
   const blob = new Uint8Array(8400), d = new DataView(blob.buffer)
-  ;[0x4d485446, 0x000101, 0x93a0].forEach((x, i) => d.setUint32(4 * i, x, true))
+  ;[0x4d485446, 0x000102, 0x93a0].forEach((x, i) => d.setUint32(4 * i, x, true))
   return blob
 }
 async function startDemo() {

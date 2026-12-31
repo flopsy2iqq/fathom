@@ -1,10 +1,11 @@
+# The chip has ordinary RAM at address 0, hence min-pagesize=0.
 # make CROSS=/path/to/bin/riscv-none-elf-
 CROSS ?= riscv-none-elf-
 PYTHON ?= python
 CC = "$(CROSS)gcc"
 FLAGS = -march=rv32imafc_zicsr -mabi=ilp32f -ffreestanding -fno-builtin -fno-pic -fno-math-errno \
         -fno-stack-protector -fno-tree-loop-distribute-patterns -ffp-contract=fast -msmall-data-limit=0 \
-        -mno-relax -Wall -Wextra -Werror -std=c11 -nostdlib
+        -mno-relax -Wall -Wextra -Werror -std=c11 -nostdlib --param=min-pagesize=0
 SOURCES = hooks.S service.c engine.c
 
 all: fathom-flash.bin

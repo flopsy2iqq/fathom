@@ -15,6 +15,8 @@ Fathom is an overlay on stock firmware 0.6. The stock code keeps running USB, th
 | --- | --- | --- |
 | `0x157c` | start of the ten-band equalizer | jump to `engine_block` |
 | `0x4cb8` | last function of the main loop | jump to `poll_entry`, which runs the service and returns to `0x4cbc` |
+| `0x11b8` | main loop: `jal 0x85d0` answers a control request | `jal` to a gate that waits until the USB buffer is empty |
+| `0x430` | main loop, right after that: paints the status light | jump to `0x44c`, only while Fathom's own light is chosen |
 
 The service writes the second jump itself after it has prepared the first set of coefficients.
 
@@ -51,6 +53,8 @@ write  4b 01 00 n+4  address(4)  data(n)     no reply
 ```
 
 The stock firmware drops a report that arrives while it handles the previous one. Fathom's tools therefore read back every write and repeat what was lost. To change the sound, write the parameters at `0x122080`, then any new value to `commit` at `0x122010`. The DAC copies it to `applied` when the new coefficients are live.
+
+Key reports and answers leave through one buffer of endpoint 6, and the stock code writes into it without checking that the computer has taken the previous packet. On a real DAC a release written on top of an answer broke the USB exchange for more than ten seconds. The computer kept the key pressed and skipped tracks all that time. So Fathom sends a key only into an empty buffer, sends the release only after the press has left, and holds back requests that need an answer until the buffer is empty. `mstatus` keeps interrupts off while the endpoint selector is in use.
 
 ## Flash
 

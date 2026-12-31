@@ -10,7 +10,7 @@ _Static_assert((sizeof(Store) - HEAD) % PART == 0, "the store is checked in whol
 static struct {
     u32 applied, hz, volume, bass_level, last, rest, ms;
     u32 press, release, seen_press, seen_release, clicks, down_at, up_at, held;
-    u32 key_up_at, clip_seen, clip_until, khz;
+    u32 key_next, key_down, key_up_at, clip_until, khz;
 } s;
 
 #define DIGEST_START 2166136261u
@@ -96,11 +96,45 @@ static void step_preset(int by)
 
 static void on_press(u32 key) { (void)key; s.press++; }
 static void on_release(u32 key) { (void)key; s.release++; }
-static void tap(u32 bits)
+
+/* Keys and answers to the page leave through one USB buffer, and the stock code writes into it
+   without looking. A report written on top of a waiting one breaks both. When that was a key
+   release, the computer kept the key pressed and skipped tracks without end. So keys wait until
+   the buffer is empty, and so do requests that need an answer. */
+static u32 interrupts_off(void)
 {
+    u32 before;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(before) :: "memory");
+    return before & 8;
+}
+static void interrupts_back(u32 before) { __asm__ volatile("csrs mstatus, %0" :: "r"(before) : "memory"); }
+static u32 buffer_empty(void)
+{
+    u32 on = interrupts_off(), endpoint = SELECTED_ENDPOINT; /* the USB interrupt selects endpoints too */
+    select_endpoint(HID_ENDPOINT);
+    u32 waiting = endpoint_status() & 1;
+    select_endpoint(endpoint);
+    interrupts_back(on);
+    return !waiting;
+}
+static void request_gate(u32 endpoint, volatile u32 *request, u32 rate)
+{
+    if (request[0] == 2 && BYTE(request[1] + 1) == 0x80 && !buffer_empty()) return; /* the next pass tries again */
+    answer_request(endpoint, request, rate);
+}
+static void tap(u32 bits) { s.key_next = bits; }
+static void keys(void)
+{
+    if (s.key_down ? (int)(s.ms - s.key_up_at) < 0 : !s.key_next) return;
+    if (!buffer_empty()) return;
+    u32 bits = s.key_down ? 0 : s.key_next, on = interrupts_off();
     send_report(HID_REPORT, bits);
-    s.key_up_at = s.ms + 30;
-    if (!s.key_up_at) s.key_up_at = 1;
+    interrupts_back(on);
+    if (bits) {
+        s.key_next = 0;
+        s.key_up_at = s.ms + 30;
+    }
+    s.key_down = bits;
 }
 static void act(u32 action)
 {
@@ -150,15 +184,20 @@ static void buttons(void)
             s.clicks = 0;
         }
     }
-    if (s.key_up_at && (int)(s.ms - s.key_up_at) >= 0) {
-        s.key_up_at = 0;
-        send_report(HID_REPORT, 0);
-    }
+}
+static void set_jump(u32 at, u32 target, u32 link)
+{
+    u32 d = target - at;
+    REG(at) = 0x6f | link | (d & 0x100000) << 11 | (d & 0x7fe) << 20 | (d & 0x800) << 9 | (d & 0xff000);
 }
 static void light(void)
 {
     u32 mode = store->global.led_mode, colour = 0;
-    if (mode == LED_STOCK || mode > LED_CLIP) return;
+    if (mode == LED_STOCK || mode > LED_CLIP) {
+        REG(LIGHT_ENTRY) = LIGHT_ORIGINAL;
+        return;
+    }
+    set_jump(LIGHT_ENTRY, LIGHT_DONE, 0); /* the stock code would paint over our colour in every pass */
     if (mode != LED_OFF) colour = store->preset[store->global.active & (PRESETS - 1)].led & 7;
     if (shared->bypass) colour = 0;
     if (mode == LED_CLIP) {
@@ -201,11 +240,6 @@ static float bass_target(void)
     return extra > 0 ? db + extra : db;
 }
 
-static void set_jump(u32 at, u32 target)
-{
-    u32 d = target - at;
-    REG(at) = 0x6f | (d & 0x100000) << 11 | (d & 0x7fe) << 20 | (d & 0x800) << 9 | (d & 0xff000);
-}
 static void defaults(void)
 {
     Params *p = &store->preset[0].params;
@@ -249,12 +283,15 @@ static void begin(void)
     s.bass_level = 99;
     REG(PLAY_KEY + 12) = (u32)on_press;
     REG(PLAY_KEY + 16) = (u32)on_release;
+    set_jump(REQUEST_ENTRY, (u32)request_gate, 1u << 7); /* jal ra */
     shared->magic = FATHOM_MAGIC;
 }
 static void unload(void)
 {
     for (u32 i = 0; i < 100; i++) REG(EQ_MEMORY + 4 * i) = 0; /* the stock filters start from silence */
     REG(EQ_ENTRY) = EQ_ORIGINAL;
+    REG(REQUEST_ENTRY) = REQUEST_ORIGINAL;
+    REG(LIGHT_ENTRY) = LIGHT_ORIGINAL;
     REG(PLAY_KEY + 12) = 0x4800314c;
     REG(PLAY_KEY + 16) = 0x480031ec;
     VOLUME_MAX = 0;
@@ -282,9 +319,10 @@ void service(void)
         engine_prepare(hz, bass_target());
         s.hz = hz;
         s.applied = shared->applied = commit;
-        if (REG(EQ_ENTRY) == EQ_ORIGINAL) set_jump(EQ_ENTRY, (u32)engine_block);
+        if (REG(EQ_ENTRY) == EQ_ORIGINAL) set_jump(EQ_ENTRY, (u32)engine_block, 0);
     }
     if (!EQ_ENABLED) EQ_ENABLED = 1;
     buttons();
+    keys();
     light();
 }

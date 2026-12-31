@@ -8,6 +8,8 @@ from unicorn import riscv_const as rv
 
 RET, KHZ = 0x00008067, 48000
 RATE, LEFT, RIGHT, CHANGED, TOP, KEY = 0x11CB7C, 0x11C02C, 0x11C030, 0x11C028, 0x11CBA0, 0x11CB2C
+REQUEST, REQUEST_ORIGINAL, REQUESTS, ANSWER = 0x11B8, 0x418070EF, 0x106540, 0x85D0  # jal 0x85d0
+PAINT, PAINT_ORIGINAL, PAINTED = 0x430, 0x0011D7B7, 0x44C  # lui a5,0x11d starts the stock light code
 RED, GREEN, BLUE = 0x20110084, 0x2011000C, 0x20110014
 GLOBAL, SECTORS = STORE + 16, (0x48024000, 0x48025000)
 PLAY, NEXT, PREV, PRESET_NEXT, BYPASS, BASS, MUTE = 1, 2, 3, 6, 8, 9, 10
@@ -22,14 +24,20 @@ class Player(Dac):
         self.chip = bytearray(flash or b"\xff" * 0x40000)
         self.m.mem_write(0x48000000, bytes(self.chip))
         self.write(0x20090008, 32)
-        for at in (0x82356, 0x8213C, 0x82200, 0x8236E, 0x4720, 0x7C7C, 0x4CBC):
+        for at in (0x82356, 0x8213C, 0x82200, 0x8236E, 0x4720, 0x7C7C, 0x4CBC, 0x7994, 0x79E4, ANSWER):
             self.write(at, RET)
         self.m.mem_write(0x41D8, struct.pack("<3I", 0x02DC7537, 0xC0050513, RET))  # li a0,48000000; ret
         self.write(EQ_ENTRY, EQ_ORIGINAL)
         self.write(POLL_ENTRY, POLL_ORIGINAL)
+        self.write(REQUEST, REQUEST_ORIGINAL)
+        self.write(PAINT, PAINT_ORIGINAL)
+        # Keys and answers leave through one USB buffer. The host empties it every `interval` ms.
+        self.packet, self.interval, self.received, self.collisions = None, 1, [], 0
+        self.write(REQUESTS, 1)
+        self.write(REQUESTS + 4, 0x11B000)
         self.write(RATE, 48000)
         self.reports, self.erases, self.reads, self.fail_after = [], [], [], None
-        for at in (0x8213C, 0x82200, 0x4720, 0x7C7C):
+        for at in (0x8213C, 0x82200, 0x4720, 0x7C7C, 0x7994, 0x79E4, ANSWER):
             self.m.hook_add(UC_HOOK_CODE, self._stub, None, at, at)
         self.write(SHARED + 12, MAGIC if installed else 0)
         self.now = 0
@@ -40,6 +48,18 @@ class Player(Dac):
         if at == 0x7C7C:
             assert a[0] == 0x106494
             self.reports.append(a[1])
+            self.send(a[1])
+        elif at == 0x7994:
+            self.write(0x200D000E, a[0], "<B")
+        elif at == 0x79E4:
+            endpoint = self.read(0x200D000E, "<B")
+            m.reg_write(rv.UC_RISCV_REG_A0, 0x2000 | (endpoint == 6 and self.packet is not None))
+        elif at == ANSWER:
+            assert a[:2] == [0x121F00, REQUESTS]
+            if self.read(REQUESTS) == 2:
+                self.write(REQUESTS, 1)
+                if self.read(0x11B001, "<B") == 0x80:
+                    self.send("answer")
         elif at == 0x8213C:
             assert a[0] % 4096 == 0 and a[0] in (0x24000, 0x25000) and a[1] <= 4096
             self.erases.append(a[0])
@@ -51,11 +71,31 @@ class Player(Dac):
             data = bytes(m.mem_read(a[1], a[2]))[:self.fail_after]
             self.chip[a[0]:a[0] + len(data)] = data
 
+    def send(self, packet):
+        self.collisions += self.packet is not None
+        self.packet = packet
+
+    def ask(self, kind=0x80):
+        self.m.mem_write(0x11B000, bytes([0x4B, kind, 0]))
+        self.write(REQUESTS, 2)
+
     def run(self, ms=1, step=1):
+        """Passes of the stock main loop: answer a request, run Fathom, paint the light."""
         for _ in range(0, ms, step):
             self.now += step
+            if self.interval and self.now % self.interval < step and self.packet is not None:
+                self.received.append(self.packet)
+                self.packet = None
+            for register, value in ((rv.UC_RISCV_REG_A0, 0x121F00), (rv.UC_RISCV_REG_A1, REQUESTS), (rv.UC_RISCV_REG_SP, 0x13F000)):
+                self.m.reg_write(register, value)
+            self.m.emu_start(REQUEST, REQUEST + 4, count=1000)
             self.write(CYCLES, self.now * KHZ & 0xFFFFFFFF)
             self.call("poll_entry")
+            if self.read(PAINT) == PAINT_ORIGINAL:
+                for pin, value in ((RED, 0x210), (GREEN, 0x210), (BLUE, 0x10)):
+                    self.write(pin, value)
+            else:
+                assert self.read(PAINT) == jump(PAINT, PAINTED)
 
     def flash(self):
         return bytes(self.chip)
@@ -133,6 +173,51 @@ def test_click_counts_and_hold():
     assert p.get("bypass") == 0
 
 
+def test_keys_and_answers_never_share_a_packet():
+    """The open page asks all the time, and its answers wait up to 16 ms in the same USB buffer. A key
+    release written on top of one got lost, so the computer skipped tracks without end."""
+    p = Player()
+    p.actions(PLAY, NEXT, PREV, 0)
+    p.interval, asked = 16, 0
+
+    def busy(ms):
+        nonlocal asked
+        for _ in range(ms):
+            if p.read(REQUESTS) == 1 and p.packet != "answer" and p.now % 21 == 0:
+                p.ask()
+                asked += 1
+            p.run()
+
+    for wait in range(20):
+        for _ in range(2):
+            p.call(p.read(KEY + 12), KEY)
+            busy(30 + wait)
+            p.call(p.read(KEY + 16), KEY)
+            busy(40)
+        busy(400)
+    p.run(40)
+    keys = [x for x in p.received if x != "answer"]
+    assert p.collisions == 0, f"{p.collisions} collisions"
+    assert keys == [16, 0] * 20, keys
+    assert p.received.count("answer") == asked > 100, asked
+
+
+def test_keys_wait_for_a_sleeping_computer():
+    p = Player()
+    p.actions(PLAY, 0, 0, 0)
+    p.interval = 0
+    p.click(gap=300)
+    p.ask()
+    p.run(50)
+    assert p.packet == 4 and p.reports == [4] and p.read(REQUESTS) == 2 and not p.collisions
+    p.ask(1)  # a command without an answer does not have to wait
+    p.run()
+    assert p.read(REQUESTS) == 1
+    p.interval = 8
+    p.run(60)
+    assert p.received == [4, 0] and not p.collisions
+
+
 def test_hold_without_an_action_is_a_click():
     p = Player()
     p.actions(PLAY, 0, 0, 0)
@@ -187,9 +272,8 @@ def test_lights():
     p = Player()
     p.put_preset(0, "Flat", params(), led=5)
     p.write(GLOBAL + 4, 0)
-    before = p.lights()
     p.run()
-    assert p.lights() == before
+    assert p.lights() == (False, False, True)  # the stock firmware paints its own colour
     p.write(GLOBAL + 4, 2)
     p.run()
     assert p.lights() == (True, False, True)
@@ -204,6 +288,9 @@ def test_lights():
     p.write(AT["limiter_gain"], 1.0, "<f")
     p.run(200)
     assert p.lights() == (True, False, True)
+    p.write(GLOBAL + 4, 0)
+    p.run()
+    assert p.lights() == (False, False, True) and p.read(PAINT) == PAINT_ORIGINAL
     p.write(GLOBAL, 0x7FFFFFFF)  # a broken index from the host must not crash the lights
     p.run()
 
@@ -262,6 +349,7 @@ def test_unload_restores_stock():
     # The stock filters start from silence, and nothing around their memory changes.
     assert bytes(p.m.mem_read(0x11C890, 408)) == b"\x55" * 4 + bytes(400) + b"\x55" * 4
     assert p.read(EQ_ENTRY) == EQ_ORIGINAL and p.read(POLL_ENTRY) == POLL_ORIGINAL
+    assert p.read(REQUEST) == REQUEST_ORIGINAL and p.read(PAINT) == PAINT_ORIGINAL
     assert (p.read(KEY + 12), p.read(KEY + 16)) == (0x4800314C, 0x480031EC)
     assert p.get("magic") == 0
 
