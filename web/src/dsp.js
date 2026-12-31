@@ -77,9 +77,16 @@ const elasticShape = ({ hz, k }, db, rate) => {
   const a = 10 ** (db / 40)
   return [Math.tan(Math.PI * hz / rate), k, 1, k * (a - 1), a * a - 1]
 }
-export const LOUD = -6 // a loud bass note in a modern master, dBFS
+export const LOUD = -3 // a loud bass note in a modern master, dBFS
 // Gain of the main shelf that remains for a bass note at `level` dBFS.
 export const shelfAt = (p, level) => Math.min(elastic(p).db, Math.max(0, BASS_LIMIT - level - p.pre))
+// The lowest value of the last three seconds, so a note does not flicker with every beat. Another
+// key means an edit: the DAC needs a moment to take it over, and db stays null until then.
+export function lowestLately(seen, value, now, key) {
+  if (seen?.key !== key) return { key, db: null, at: now, from: now + 400 }
+  if (now < seen.from || seen.db !== null && value > seen.db && now - seen.at <= 3000) return seen
+  return { ...seen, db: value, at: now }
+}
 
 // Whole curve in dB for quiet music, or for bass notes at `level` dBFS.
 export function curve(p, freqs, rate = 48000, level = -60, extraBass = 0) {

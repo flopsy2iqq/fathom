@@ -1,6 +1,6 @@
 import { Chart, el, zoneOf, ZONES } from './chart.js'
 import { APP, Dac, DacError, PRESETS, hasReport } from './dac.js'
-import { LIMITS, LOUD, TYPES, BAND_LIMITS, clean, clamp, decodeName, encodeName, formatEq, fromLink, hasGain, mainShelf, parseEq, roomFor, shelfAt, toLink, works } from './dsp.js'
+import { LIMITS, LOUD, TYPES, BAND_LIMITS, clean, clamp, decodeName, encodeName, formatEq, fromLink, hasGain, lowestLately, mainShelf, parseEq, roomFor, shelfAt, toLink, works } from './dsp.js'
 import { fit, level, measurement, parseCurve, parseList, resample, search } from './fit.js'
 import { story } from './home.js'
 import { ROM, Rom, backup, inspect, install, keepBackup, keptBackup, restore, sameUnit } from './rom.js'
@@ -348,8 +348,12 @@ async function meter() {
   }
   meter.on = false
 }
-let status = ''
+let status = '', given = null
 function hear(m) {
+  // What the main shelf really gives to the music that plays now.
+  const before = given?.db
+  given = m.playing && !state.flat && !state.test ? lowestLately(given, 20 * Math.log10(Math.max(m.bass, 1)), performance.now(), state.preset) : null
+  if (Math.round(before ?? -1) !== Math.round(given?.db ?? -1)) refresh()
   const held = Math.min(1, m.reduction)
   chart.svg.style.setProperty('--beat', m.playing ? clamp(1 + Math.log10(Math.max(m.output, 1e-6)) / 1.6, 0, 1).toFixed(2) : 0)
   status = m.playing ? [t('rateMeter', decimal(+(m.rate / 1000).toFixed(1))), held < 0.944 ? t('held', decimal((20 * Math.log10(held)).toFixed(1)).replace('-', '−')) : ''].filter(Boolean).join(', ') : t('noSound')
@@ -533,10 +537,11 @@ function eqView() {
   const pre = h('input', { type: 'number', id: 'pre', min, max, step: stepBy, oninput: () => { if (pre.value !== '' && pre.checkValidity()) change({ pre: +pre.value }) } })
   const auto = button(t('auto'), () => change({ pre: roomFor(state.preset) }), { id: 'room', title: t('autoHint') }), note = h('p', { class: 'hint' })
   bindings.push(() => {
-    const p = state.preset, main = mainShelf(p), rest = shelfAt(p, LOUD)
+    const p = state.preset, main = mainShelf(p), rest = given?.db ?? shelfAt(p, LOUD)
     if (pre !== document.activeElement) pre.value = p.pre
     auto.hidden = p.pre === roomFor(p)
-    note.textContent = [main >= 0 && rest < p.bands[main].db - 0.05 ? t('shelfNow', inDb(Math.round(10 * rest) / 10), inDb(p.bands[main].db)) : '', state.rate > 200000 ? t('fast') : ''].filter(Boolean).join(' ')
+    const cut = main >= 0 && p.pre > roomFor(p) && rest < p.bands[main].db - 1
+    note.textContent = [cut ? t(given?.db == null ? 'shelfLoud' : 'shelfNow', inDb(Math.round(rest)), inDb(p.bands[main].db)) : '', state.rate > 200000 ? t('fast') : ''].filter(Boolean).join(' ')
   })
   return [presetRow(), chart.host, memory.table ? bandTable() : inspector(),
     h('div', { class: 'under' }, h('label', { for: 'pre' }, t('pre')), pre, h('span', { class: 'unit' }, t('db', '')), auto, note, h('span', { class: 'space' }),

@@ -99,6 +99,20 @@ test('loud bass keeps less of the shelf than quiet bass, and the preamp gives it
   assert.equal(dsp.shelfAt(shelf(12, { pre: -6 }), -7.5), 12)
   assert.equal(dsp.shelfAt(shelf(-5), -40), 0)
 })
+test('the note about cut lows holds the deepest cut for three seconds and starts afresh after an edit', () => {
+  const first = {}, second = {}
+  let seen = dsp.lowestLately(null, 1, 0, first)
+  assert.equal(seen.db, null) // the DAC still plays the old setting
+  seen = dsp.lowestLately(seen, 1, 200, first)
+  assert.equal(seen.db, null)
+  seen = dsp.lowestLately(seen, 9, 600, first)
+  seen = dsp.lowestLately(seen, 2, 700, first)
+  seen = dsp.lowestLately(seen, 12, 3600, first)
+  assert.equal(seen.db, 2)
+  seen = dsp.lowestLately(seen, 12, 3800, first)
+  assert.equal(seen.db, 12)
+  assert.equal(dsp.lowestLately(seen, 1, 3900, second).db, null)
+})
 
 test('the elastic shelf has the shape of an ordinary low shelf', () => {
   for (const db of [0.5, 6, 15]) for (const fs of [44100, 384000]) for (const f of [20, 60, 105, 300, 2000]) {

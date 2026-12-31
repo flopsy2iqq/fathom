@@ -1,5 +1,5 @@
 // Offline copy. The network wins, so an update shows up on the next visit.
-const CACHE = 'fathom-6'
+const CACHE = 'fathom-7'
 const FILES = ['./', 'style.css', 'icon.svg', 'manifest.webmanifest', 'fonts/sofia-latin.woff2', 'fonts/sofia-cyrillic.woff2', 'firmware/fathom.bin', 'firmware/fathom-flash.bin',
   ...['app', 'chart', 'dac', 'dsp', 'fake', 'fit', 'home', 'rom', 'scene', 'targets', 'text', 'ui'].map(name => `src/${name}.js`)]
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())))
