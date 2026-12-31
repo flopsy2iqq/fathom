@@ -22,23 +22,29 @@ const u32 = n => new Uint8Array(new Uint32Array([n]).buffer)
 const word = (bytes, i = 0) => new DataView(bytes.buffer, bytes.byteOffset).getUint32(4 * i, true)
 const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i])
 
+// Jobs handed to one line run one after another. A failed job does not stop the line.
+function line() {
+  let last = Promise.resolve()
+  return job => {
+    const run = last.then(job)
+    last = run.catch(() => {})
+    return run
+  }
+}
+
 export const hasReport = device => device.collections.some(function find(c) {
   return c.outputReports?.some(r => r.reportId === REPORT) || c.children?.some(find)
 })
 
 export class Dac {
-  #queue = Promise.resolve()
+  #requests = line() // replies carry no sequence number
+  #writes = line() // a repeated write must not bring back a value that a later one replaced
+  #commands = line() // the DAC has one place for a command
   #sent = null
   lost = () => {}
 
   constructor(device) { this.device = device }
 
-  // One request at a time: replies carry no sequence number.
-  #serial(job) {
-    const run = this.#queue.then(job)
-    this.#queue = run.catch(() => {})
-    return run
-  }
   #ask(request, matches) {
     return new Promise((resolve, reject) => {
       const done = (value, error) => {
@@ -60,7 +66,7 @@ export class Dac {
   get(command, body = [], matches = () => true) {
     const request = new Uint8Array(63)
     request.set([0x80, command, ...body])
-    return this.#serial(async () => {
+    return this.#requests(async () => {
       for (let left = 2; ; left--) {
         try { return await this.#ask(request, matches) } catch (e) { if (e.code !== 'timeout' || !left) throw e }
       }
@@ -69,7 +75,7 @@ export class Dac {
   set(command, body = []) {
     const report = new Uint8Array(63)
     report.set([1, command, ...body])
-    return this.#serial(() => this.device.sendReport(REPORT, report).catch(e => { throw new DacError('gone', e.message) }))
+    return this.#requests(() => this.device.sendReport(REPORT, report).catch(e => { throw new DacError('gone', e.message) }))
   }
 
   async read(address, size) {
@@ -84,7 +90,8 @@ export class Dac {
   #put(address, part) { return this.set(0, [part.length + 4, ...u32(address), ...part]) }
   // The stock firmware drops a report that arrives while it still handles the previous one.
   // So read everything back and repeat what was lost.
-  async write(address, bytes, progress = () => {}) {
+  write(address, bytes, progress = () => {}) { return this.#writes(() => this.#write(address, bytes, progress)) }
+  async #write(address, bytes, progress) {
     const chunk = i => bytes.subarray(i, i + CHUNK)
     let missing = Array.from({ length: Math.ceil(bytes.length / CHUNK) }, (_, i) => i * CHUNK)
     for (let left = 6; missing.length; left--) {
@@ -132,7 +139,8 @@ export class Dac {
     this.#sent = null
     if (await this.identify() !== 'fathom') throw new DacError('start')
   }
-  async #command(number, argument = 0) {
+  #command(number, argument = 0) { return this.#commands(() => this.#order(number, argument)) }
+  async #order(number, argument) {
     const before = await this.word(AT.done)
     await this.write(AT.argument, u32(argument))
     for (let i = 0; i < 6; i++) {
@@ -150,8 +158,11 @@ export class Dac {
     this.state = 'stock'
   }
 
-  // Send only the parts that changed, then raise the commit counter.
-  async play(preset, options) {
+  active = () => this.word(SHARED + 0x5c)
+  // Send only the parts that changed, then raise the commit counter. Returns false and sends nothing
+  // when the DAC plays another slot than options.slot, because its button changed the preset.
+  async play(preset, options = {}) {
+    if (options.slot !== undefined && await this.active() !== options.slot) return false
     const next = pack(preset, options)
     for (let i = 0; i < PARAMS_SIZE; i += CHUNK) {
       const part = next.subarray(i, i + CHUNK)
@@ -160,6 +171,7 @@ export class Dac {
     this.#sent = next
     // Random, because the DAC counts up by itself when its button changes the preset.
     await this.write(AT.commit, crypto.getRandomValues(new Uint8Array(4)))
+    return true
   }
   forget() { this.#sent = null }
 
@@ -184,9 +196,11 @@ export class Dac {
   }
   // Resolves to 'flash' when the DAC keeps the presets, or 'ram' during a trial run.
   async save() {
-    await this.write(AT.saved, u32(0))
-    await this.#command(CMD.save)
-    const result = await this.word(AT.saved)
+    const result = await this.#commands(async () => {
+      await this.write(AT.saved, u32(0))
+      await this.#order(CMD.save, 0)
+      return this.word(AT.saved)
+    })
     if (result !== 1 && result !== 3) throw new DacError('save', result)
     return result === 1 ? 'flash' : 'ram'
   }

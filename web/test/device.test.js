@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { Dac } from '../src/dac.js'
-import { clean } from '../src/dsp.js'
+import { clean, pack } from '../src/dsp.js'
 import { FakeDac } from '../src/fake.js'
-import { Rom, backup, inspect, install, restore, sha256, withFathom, withoutFathom, STOCK_06 } from '../src/rom.js'
+import { Rom, backup, inspect, install, keepBackup, keptBackup, restore, sameUnit, sha256, withFathom, withoutFathom, STOCK_06 } from '../src/rom.js'
 
 const image = (fill = 7) => {
   const a = new Uint8Array(0x3000).fill(fill), d = new DataView(a.buffer)
@@ -76,6 +76,48 @@ test('writes that the stock firmware drops are repeated', async () => {
   assert.equal(await dac.identify(), 'stock')
 })
 
+test('overlapping writes to one place end with the last value', async () => {
+  for (let round = 0; round < 12; round++) {
+    const fake = new FakeDac(), dac = new Dac(fake.device)
+    await dac.start(blob())
+    await dac.loadStore()
+    fake.dropWrites = 0.15
+    await Promise.all(Array.from({ length: 13 }, (_, i) => dac.setGlobal('cap', 60 - 5 * i)))
+    assert.equal(fake.view.getUint32(0x123010 + 24, true), 0)
+    assert.equal(dac.global.cap, 0)
+  }
+})
+
+test('overlapping commands all run, in order', async () => {
+  const fake = new FakeDac(), dac = new Dac(fake.device)
+  await dac.start(blob())
+  await dac.loadStore()
+  for (let i = 1; i < 4; i++) await dac.putPreset(i, clean({ bass: i }))
+  fake.dropWrites = 0.15
+  const results = await Promise.all([dac.choose(1), dac.save(), dac.choose(3), dac.save(), dac.choose(2)])
+  assert.deepEqual([results[1], results[3]], ['ram', 'ram'])
+  assert.equal(await dac.active(), 2)
+})
+
+test('a preset that the button changed is never mixed with edits of the old one', async () => {
+  const fake = new FakeDac(), dac = new Dac(fake.device), button = new Dac(fake.device)
+  await dac.start(blob())
+  await dac.loadStore()
+  await button.loadStore()
+  const a = clean({ name: 'A', bass: 3 }), b = clean({ name: 'B', bass: 9, pre: -12 })
+  await dac.putPreset(0, a)
+  await dac.putPreset(1, b)
+  await dac.choose(0)
+  assert.equal(await dac.play(a, { slot: 0 }), true)
+  await button.choose(1)
+  fake.log.length = 0
+  assert.equal(await dac.play({ ...a, bass: 4 }, { slot: 0 }), false)
+  assert.equal(fake.log.length, 0)
+  dac.forget()
+  assert.equal(await dac.play(b, { slot: 1 }), true)
+  assert.deepEqual(fake.ram.slice(0x122080, 0x122080 + 304), pack(b))
+})
+
 test('unknown firmware is left alone', async () => {
   const fake = new FakeDac(), dac = new Dac(fake.device)
   fake.ram[0x157c] ^= 1
@@ -144,7 +186,7 @@ test('update keeps presets and replaces the image', async () => {
 test('foreign firmware, foreign backups and damaged files are refused before any write', async () => {
   const fake = new FakeDac(), k = await known(fake.flash), rom = await atRom(fake), good = await backup(rom)
   const wrong = good.slice(); wrong[5000] ^= 1
-  const busy = good.slice(); busy[0x21000] = 1
+  const busy = good.slice(); busy[0x1f800] = 1
   fake.log.length = 0
   await assert.rejects(install(rom, wrong, image(), undefined, k), { code: 'unsupported' })
   await assert.rejects(install(rom, busy, image(), undefined, k), { code: 'unsupported' })
@@ -191,6 +233,59 @@ test('a half-written flash accepts only a backup of the same DAC', async () => {
   assert.equal(fake.log.length, 0)
   await restore(rom, damaged, saved, undefined, k)
   assert.deepEqual(fake.flash, saved)
+})
+
+test('an interruption that spared the stock code can be finished or undone', async () => {
+  const original = FakeDac.blankFlash(), k = await known(original)
+  for (const cut of [1, 20, 40]) for (const next of ['install', 'remove']) {
+    const fake = new FakeDac(original.slice())
+    let rom = await atRom(fake)
+    fake.cutAfter = cut
+    await assert.rejects(install(rom, original, image(), undefined, k))
+    fake.cutAfter = undefined
+    rom = await atRom(fake)
+    const found = await backup(rom)
+    assert.equal(await inspect(found, k), 'interrupted')
+    await assert.rejects(restore(rom, found, found, undefined, k), { code: 'unsupported' })
+    if (next === 'install') await install(rom, found, image(), undefined, k)
+    else await restore(rom, found, null, undefined, k)
+    assert.deepEqual(fake.flash, next === 'install' ? withFathom(original, image()) : original)
+  }
+  // Removal puts the stock code back first, so the rest of it can be repeated too.
+  const fake = new FakeDac(withFathom(original, image())), rom = await atRom(fake)
+  fake.cutAfter = 17 + 5
+  await assert.rejects(restore(rom, fake.flash.slice(), null, undefined, k))
+  assert.equal(await inspect(fake.flash, k), 'interrupted')
+})
+
+test('a backup repairs damage anywhere in the stock code', async () => {
+  const fake = new FakeDac(), k = await known(fake.flash), rom = await atRom(fake), saved = await backup(rom)
+  fake.flash.fill(0xff, 0x9000, 0xa000)
+  fake.flash.fill(0x55, 0x30000, 0x30100)
+  assert.equal(await inspect(fake.flash, k), 'unknown')
+  assert.equal(sameUnit(fake.flash, saved), true)
+  await restore(rom, fake.flash.slice(), saved, undefined, k)
+  assert.deepEqual(fake.flash, saved)
+})
+
+test('the browser keeps a backup byte for byte', () => {
+  const shelf = {}, flash = Uint8Array.from({ length: 0x40000 }, (_, i) => i * 7 + (i >> 8) & 255)
+  assert.equal(keptBackup(shelf), null)
+  keepBackup(flash, shelf)
+  assert.ok(Buffer.from(flash).equals(keptBackup(shelf)))
+  shelf.fathomBackup = shelf.fathomBackup.slice(0, 1000)
+  assert.equal(keptBackup(shelf), null)
+  const full = new Proxy({}, { set() { throw new Error('quota') } })
+  keepBackup(flash, full) // a full or blocked storage is not an error
+})
+
+test('the page can tell whether a failed job wrote anything', async () => {
+  const fake = new FakeDac(), k = await known(fake.flash), rom = await atRom(fake), saved = await backup(rom)
+  await assert.rejects(install(rom, saved, new Uint8Array(0x3000), undefined, k))
+  assert.equal(rom.wrote, false)
+  fake.badWrites = 1e9
+  await assert.rejects(install(rom, saved, image(), undefined, k), { code: 'verify' })
+  assert.equal(rom.wrote, true)
 })
 
 const dump = new URL('../../private/stock-0.6.bin', import.meta.url)

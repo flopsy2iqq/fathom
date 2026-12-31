@@ -49,6 +49,7 @@ const area = (offset, length) => new Uint8Array(new Uint32Array([BASE + offset, 
 export class Rom {
   constructor(device) { this.device = device }
   lost = () => {}
+  wrote = false // true once a job has touched flash
 
   send(command, body) {
     return new Promise((resolve, reject) => {
@@ -82,6 +83,7 @@ export class Rom {
     return out
   }
   async writeSector(offset, data) {
+    this.wrote = true
     await this.send(ERASE, area(offset, SECTOR))
     for (let i = 0; i < SECTOR; i += BLOCK) await this.send(WRITE, data.subarray(i, i + BLOCK))
     if (!same(await this.read(offset, SECTOR), data)) throw new DacError('verify')
@@ -103,7 +105,11 @@ export class Rom {
   reboot() { return this.send(REBOOT).catch(e => { if (!['gone', 'timeout'].includes(e.code)) throw e }) }
 }
 
-// 'stock', 'fathom' or 'unknown'. Only the first two may be changed.
+const empty = (flash, from, to) => flash.subarray(from, to).every(x => x === 0)
+
+// 'stock', 'fathom', 'interrupted' or 'unknown'. Interrupted means that the stock code is whole, but
+// an installation or removal left something in Fathom's area. Nothing runs from there without the
+// hook, so all three may be changed. Unknown flash only accepts a backup of the same DAC.
 export async function inspect(flash, known = STOCK_06) {
   if (flash.length !== FLASH_SIZE) return 'unknown'
   const code = flash.slice(0, STOCK_END), hook = code.subarray(HOOK, HOOK + 8)
@@ -111,8 +117,9 @@ export async function inspect(flash, known = STOCK_06) {
   hook.set(HOOK_STOCK)
   if (await sha256(code) !== known) return 'unknown'
   if (ours) return 'fathom'
-  // The rest must be the empty padding that stock 0.6 has here, or what an earlier removal left.
-  return flash.subarray(STOCK_END, OWN_END).every(x => x === 0) && same(flash.subarray(HOOK, HOOK + 8), HOOK_STOCK) ? 'stock' : 'unknown'
+  // Stock 0.6 has empty padding here, and a removal leaves it empty too.
+  if (!same(flash.subarray(HOOK, HOOK + 8), HOOK_STOCK) || !empty(flash, STOCK_END, IMAGE)) return 'unknown'
+  return empty(flash, IMAGE, OWN_END) ? 'stock' : 'interrupted'
 }
 export function withFathom(flash, image) {
   if (image.length > IMAGE_END - IMAGE || new DataView(image.buffer, image.byteOffset).getUint32(0x200, true) !== 0x4d485446) throw new DacError('blob')
@@ -129,14 +136,21 @@ export function withoutFathom(flash) {
   return out
 }
 
-// After an interrupted write the flash looks unknown. A backup may repair it when everything that
-// Fathom never writes is the same in both. The end of the flash holds settings that change.
-export function sameUnit(flash, saved) {
-  for (let at = 0; at < 0x38000; at += SECTOR) {
-    const ours = at === (HOOK & -SECTOR) || at >= IMAGE && at < OWN_END
-    if (!ours && !same(flash.subarray(at, at + SECTOR), saved.subarray(at, at + SECTOR))) return false
-  }
-  return true
+// The sector at 0x37000 belongs to the single DAC and nothing here writes it. The code before it is
+// checked by its hash, and the settings behind it change in use.
+export const sameUnit = (flash, saved) => same(flash.subarray(0x37000, 0x38000), saved.subarray(0x37000, 0x38000))
+
+// The last stock backup stays in this browser as well, in case the file gets lost.
+export function keepBackup(flash, shelf = localStorage) {
+  let text = ''
+  for (let i = 0; i < flash.length; i += 4096) text += String.fromCharCode(...flash.subarray(i, i + 4096))
+  try { shelf.fathomBackup = btoa(text) } catch { /* storage is full or blocked */ }
+}
+export function keptBackup(shelf = localStorage) {
+  try {
+    const flash = Uint8Array.from(atob(shelf.fathomBackup), c => c.charCodeAt(0))
+    return flash.length === FLASH_SIZE ? flash : null
+  } catch { return null }
 }
 
 // Two full reads must agree before the result counts as a backup.
@@ -153,11 +167,13 @@ async function change(rom, current, target, last, progress) {
   return target
 }
 export async function install(rom, current, image, progress = () => {}, known) {
+  rom.wrote = false
   if (await inspect(current, known) === 'unknown') throw new DacError('unsupported')
   return change(rom, current, withFathom(current, image), true, progress)
 }
 // Back to stock. With the owner's backup every byte returns, settings included.
 export async function restore(rom, current, saved, progress = () => {}, known) {
+  rom.wrote = false
   if (saved ? await inspect(saved, known) !== 'stock' || !sameUnit(current, saved) : await inspect(current, known) === 'unknown') throw new DacError('unsupported')
   return change(rom, current, saved ?? withoutFathom(current), false, progress)
 }
