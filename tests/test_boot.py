@@ -2,8 +2,7 @@
 import struct
 
 from harness import ROOT, SHARED, STOP, Dac
-from layout import AT, MAGIC
-from link import EQ_ENTRY, EQ_ORIGINAL, POLL_ENTRY, POLL_ORIGINAL, jump
+from layout import AT, EQ_ENTRY, EQ_ORIGINAL, MAGIC, POLL_ENTRY, POLL_ORIGINAL, jump
 from test_service import RATE, RET, Player
 from unicorn import riscv_const as rv
 

@@ -3,17 +3,11 @@ import struct
 import time
 
 import layout
-from hidwin import Device, query
+from hidwin import query
+from layout import CODE, CODE_END, EQ_ENTRY, EQ_ORIGINAL, POLL_ENTRY, POLL_ORIGINAL
 from peek import peek
 
 VID, PID = 0x3302, 0x43E8
-EQ_ENTRY, EQ_ORIGINAL, POLL_ENTRY, POLL_ORIGINAL = 0x157C, 0x1CC05663, 0x4CB8, 0x8E1FE78B
-CODE, CODE_END = 0x9380, 0xC000
-
-
-def jump(at, to):
-    d = to - at
-    return 0x6F | (d & 0x100000) << 11 | (d & 0x7FE) << 20 | (d & 0x800) << 9 | d & 0xFF000
 
 
 def word(dev, at):

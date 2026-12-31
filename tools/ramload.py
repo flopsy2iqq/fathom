@@ -5,10 +5,9 @@ import sys
 import time
 
 import layout
-from link import (CODE, EQ_ENTRY, EQ_ORIGINAL, PID, POLL_ENTRY, POLL_ORIGINAL, VID, jump, poke,
-                  read_meters, running, unload, word)
 from hidwin import Device
-from peek import peek
+from layout import CODE, EQ_ENTRY, EQ_ORIGINAL, POLL_ENTRY, POLL_ORIGINAL, jump
+from link import PID, VID, poke, read_meters, running, unload, word
 
 BLOB = pathlib.Path(__file__).resolve().parent.parent / "firmware/fathom.bin"
 

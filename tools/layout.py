@@ -3,6 +3,8 @@ import struct
 
 MAGIC, SHARED, STORE, CAPTURE = 0x4D485446, 0x122000, 0x123000, 0x126000
 PARAMS, CAPTURE_FRAMES, PRESET_SIZE = SHARED + 0x80, 4096, 344
+EQ_ENTRY, EQ_ORIGINAL, POLL_ENTRY, POLL_ORIGINAL = 0x157C, 0x1CC05663, 0x4CB8, 0x8E1FE78B
+CODE, CODE_END = 0x9380, 0xC000
 TYPES = dict(off=0, peak=1, low=2, high=3, lowpass=4, highpass=5, notch=6)
 NAMES = ("pre post ll rl lr rr ceiling release_ms bass_hz bass_k bass_gain bass_limit bass_attack_ms "
          "bass_release_ms harm_hz harm2 harm3 loud_slope loud_max cross_hz cross_gain flat_gain").split()
@@ -13,6 +15,12 @@ HEAD = "magic abi version installed commit applied command argument save_status 
 METERS = ("in_peak out_peak limiter_gain bass_now rate frames cycles cycles_max period core_khz clips active "
           "volume_code resets").split()
 AT = {name: SHARED + 4 * i for i, name in enumerate(HEAD + METERS + ["capture_arm", "capture_pos", "done"])}
+
+
+def jump(at, to):
+    """The jal instruction that replaces the word at `at`."""
+    d = to - at
+    return 0x6F | (d & 0x100000) << 11 | (d & 0x7FE) << 20 | (d & 0x800) << 9 | d & 0xFF000
 
 
 def params(sections=(), **changes):

@@ -2,8 +2,7 @@
 import struct
 
 from harness import CYCLES, SHARED, STORE, Dac, params
-from layout import AT, MAGIC, PRESET_SIZE, preset
-from link import EQ_ENTRY, EQ_ORIGINAL, POLL_ENTRY, POLL_ORIGINAL, jump
+from layout import AT, EQ_ENTRY, EQ_ORIGINAL, MAGIC, POLL_ENTRY, POLL_ORIGINAL, PRESET_SIZE, jump, preset
 from unicorn import UC_HOOK_CODE
 from unicorn import riscv_const as rv
 
