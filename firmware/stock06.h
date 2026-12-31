@@ -36,8 +36,8 @@
 #define FLASH_MAP 0x48000000u       /* the same flash as plain memory, through the cache */
 #define EQ_MEMORY 0x11c894u         /* ten bands of ten words */
 
-#define LED_RED REG(0x20110084)
-#define LED_GREEN REG(0x2011000c)
+#define LED_RED REG(0x2011000c)
+#define LED_GREEN REG(0x20110084)
 #define LED_BLUE REG(0x20110014)
 #define LED_ON 0x10u
 #define LED_OFF_LEVEL 0x210u

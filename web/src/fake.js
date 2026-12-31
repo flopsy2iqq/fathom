@@ -74,7 +74,7 @@ export class FakeDac extends EventTarget {
   #begin() {
     const installed = this.#get(SHARED + 12) === MAGIC
     this.ram.fill(0, SHARED, SHARED + 0x1b0)
-    ;[MAGIC, 1, 0x000102, installed ? 1 : 0].forEach((x, i) => this.#set(SHARED + 4 * i, x))
+    ;[MAGIC, 1, 0x000103, installed ? 1 : 0].forEach((x, i) => this.#set(SHARED + 4 * i, x))
     this.#set(EQ, 0x6f)
     const saved = this.flash.subarray(KEEP, KEEP + 2832)
     if (installed && new DataView(saved.buffer, saved.byteOffset).getUint32(0, true) === MAGIC) this.ram.set(saved, STORE)
