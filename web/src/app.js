@@ -1,7 +1,7 @@
 import { Chart } from './chart.js'
 import { APP, Dac, DacError, PRESETS, hasReport } from './dac.js'
 import { LIMITS, LOUD, TYPES, bassAt, clean, encodeName, decodeName, formatEq, fromLink, parseEq, toLink, clamp } from './dsp.js'
-import { ROM, Rom, backup, inspect, install, restore } from './rom.js'
+import { ROM, Rom, backup, inspect, install, keepBackup, keptBackup, restore, sameUnit } from './rom.js'
 import { TEXT } from './text.js'
 import { button, check, download, h, openFile, select, slider } from './ui.js'
 
@@ -34,30 +34,58 @@ const state = {
   link: null, dac: null, rom: null, demo: null, busy: '', progress: 0, message: '',
   slot: 0, presets: [starting('deep'), ...Array(PRESETS - 1).fill(null)], preset: null, saved: true, flat: false, rate: 48000, volume: 0,
   global: { active: 0, light: 0, click1: 1, click2: 0, click3: 0, hold: 0, cap: 0, bassLevel: 2 }, stock: null,
-  tab: memory.tab ?? 'bass', test: null, flash: null, backup: null, agreed: false,
+  tab: memory.tab ?? 'bass', test: null, flash: null, agreed: false, finished: null,
+  broken: false, // a write failed and the flash was not read since
 }
 state.preset = state.presets[0]
 let undo = [], redo = [], lastEdit = ''
 
 // ---- sending -------------------------------------------------------------------------------
-let pending = false, pumping = false, storeTimer
+let pending = false, pumping = false, storeTimer, unstored = null
 async function pump() {
   if (pumping || !state.dac) return
   pumping = true
   try {
     while (pending && state.dac) {
       pending = false
-      await state.dac.play(state.preset, { matched: !!state.test })
+      if (!await state.dac.play(state.preset, { matched: !!state.test, slot: state.slot })) await follow()
     }
   } catch (e) { fail(e) } finally { pumping = false }
+}
+// The button changed the preset. Show that one and send all of it, in case an edit slipped in between.
+async function follow() {
+  const dac = state.dac, active = await dac.active()
+  if (active !== state.slot) {
+    storeNow()
+    if (!state.presets[active]) state.presets = (await dac.loadStore()).presets
+    pick(active)
+    build()
+  }
+  dac.forget()
+  pending = true
+}
+// Edits reach the preset memory of the DAC half a second after the last one.
+function storeLater() {
+  clearTimeout(storeTimer)
+  unstored = [state.slot, state.preset]
+  storeTimer = setTimeout(storeNow, 500)
+}
+function storeNow() {
+  const job = unstored
+  forgetStore()
+  if (!job || !live()) return
+  state.dac.putPreset(...job).catch(fail)
+  keepBank()
+}
+function forgetStore() {
+  clearTimeout(storeTimer)
+  unstored = null
 }
 function send() {
   if (state.dac?.state !== 'fathom') return
   pending = true
   pump()
-  clearTimeout(storeTimer)
-  const slot = state.slot, preset = state.preset
-  storeTimer = setTimeout(() => { state.dac?.putPreset(slot, preset).catch(fail); keepBank() }, 500)
+  storeLater()
 }
 function change(changes, edit = Object.keys(changes).join()) {
   if (edit !== lastEdit) undo.push(state.preset)
@@ -84,12 +112,29 @@ function step(from, to) {
   build()
 }
 const run = work => (...args) => Promise.resolve(work(...args)).catch(fail)
+// A slider sends many values. Only the latest one of each setting goes out.
+const globals = new Map()
+let sending = null
 async function setGlobal(name, value) {
   state.global[name] = value
   state.saved = false
   refresh()
-  if (live()) await state.dac.setGlobal(name, value)
   keepBank()
+  if (!live()) return
+  globals.set(name, value)
+  if (!sending) await (sending = sendGlobals())
+}
+async function sendGlobals() {
+  try {
+    while (globals.size && live()) {
+      const [[name, value]] = globals
+      globals.delete(name)
+      await state.dac.setGlobal(name, value)
+    }
+  } finally {
+    globals.clear()
+    sending = null
+  }
 }
 
 // ---- messages ------------------------------------------------------------------------------
@@ -131,7 +176,7 @@ async function attach(device) {
   if (device.vendorId === ROM.vendorId) {
     state.rom = new Rom(device)
     state.dac = null
-    state.flash = null
+    state.flash = state.finished = null
     state.agreed = false
     state.tab = 'firmware'
     build()
@@ -139,34 +184,36 @@ async function attach(device) {
     return
   }
   state.rom = null
-  state.dac = new Dac(device)
+  state.broken = false
+  const dac = state.dac = new Dac(device)
   build()
-  await state.dac.identify()
-  if (state.dac.state === 'fathom') await enter()
-  else if (state.dac.state === 'other') state.message = t('e_unsupported')
-  state.stock = await state.dac.stockSettings()
+  await dac.identify()
+  if (dac.state === 'fathom') await enter()
+  else if (dac.state === 'other') state.message = t('e_unsupported')
+  state.stock = await dac.stockSettings()
   build()
 }
 async function enter() {
   const shared = takeShared()
-  await state.dac.loadStore()
-  state.global = state.dac.global
-  state.presets = state.dac.presets
-  const used = state.presets.filter(Boolean)
-  if (used.length === 1 && used[0].name === 'Flat') {
+  const dac = state.dac
+  await dac.loadStore()
+  state.presets = dac.presets
+  const used = state.presets.filter(Boolean), fresh = used.length === 1 && used[0].name === 'Flat'
+  if (fresh) {
     // A fresh start. Bring back the presets of the last trial, or offer something in every slot.
     const bank = !state.demo && Array.isArray(memory.bank) ? memory.bank.map(p => p && clean(p)) : await firstBank()
-    for (const [i, p] of bank.entries()) await state.dac.putPreset(i, p)
-    for (const [name, value] of Object.entries(state.demo ? {} : memory.global ?? {})) if (name !== 'active' && Number.isInteger(value)) await state.dac.setGlobal(name, value)
-    const active = bank[memory.global?.active] ? memory.global.active : 0
-    await state.dac.choose(active)
-    if (state.dac.installed) await state.dac.save()
+    for (const [i, p] of bank.entries()) await dac.putPreset(i, p)
+    for (const [name, value] of Object.entries(state.demo ? {} : memory.global ?? {})) if (name !== 'active' && Number.isInteger(value)) await dac.setGlobal(name, value)
+    await dac.choose(bank[memory.global?.active] ? memory.global.active : 0)
   }
+  state.global = { ...dac.global }
   pick(state.global.active)
   state.saved = true
   undo = []
   if (shared) change(shared)
   meter()
+  // Last, because everything else works without it.
+  if (fresh && dac.installed) await dac.save().catch(e => { state.saved = false; fail(e) })
 }
 async function firstBank() {
   const bank = [...ORDER.map(starting), null], old = await state.dac.stockEq()
@@ -177,7 +224,7 @@ function keepBank() {
   if (live() && !state.demo) remember({ bank: state.presets, global: state.global })
 }
 function pick(i) {
-  state.slot = i
+  state.slot = state.global.active = i
   state.preset = state.presets[i] ?? clean()
   undo = []
   redo = []
@@ -219,7 +266,7 @@ function listen(target) {
     if (e.device !== state.link) return
     const leaving = state.busy === 'leaving'
     drop()
-    if (!leaving) state.message = t('e_gone')
+    if (!leaving && !state.broken) state.message = t('e_gone') // a failed write has its own message
     build()
   })
   target.addEventListener('connect', run(async e => {
@@ -259,10 +306,9 @@ async function meter() {
         }
         // The Play button may have changed the preset or the bypass.
         if (n % 6 === 0 && !pending && !pumping && !state.test) {
-          if (m.active !== state.slot && m.active < PRESETS && state.presets[m.active]) {
-            pick(m.active)
-            dac.forget()
-            build()
+          if (m.active !== state.slot) {
+            await follow()
+            pump()
           }
           const flat = await dac.isFlat()
           if (flat !== state.flat && !state.test) { state.flat = flat; refresh() }
@@ -330,7 +376,7 @@ function buildBar() {
         document.documentElement.dataset.theme = theme
         remember({ theme })
       }, { class: 'plain theme', 'aria-label': t('theme'), title: t('theme') }),
-      s.link ? button(t('disconnect'), run(async () => { const d = s.link; clearTimeout(storeTimer); drop(); s.demo = null; await d.close(); build() }))
+      s.link ? button(t('disconnect'), run(async () => { const d = s.link; forgetStore(); drop(); s.demo = null; await d.close(); build() }), { disabled: ['reading', 'writing'].includes(s.busy) })
         : button(t('connect'), run(connect), { class: 'main', disabled: !navigator.hid })))
 }
 function buildNotice() {
@@ -350,7 +396,7 @@ function buildBank() {
   const slots = h('div', { class: 'slots', role: 'tablist', 'aria-label': t('presets') }, s.presets.map((p, i) => {
     const b = button('', run(async () => {
       if (!p) { state.presets[i] = clean({ name: '' }) }
-      clearTimeout(storeTimer)
+      forgetStore()
       if (live()) {
         await s.dac.putPreset(s.slot, s.preset)
         if (!p) await s.dac.putPreset(i, clean({ name: `${i + 1}` }))
@@ -374,8 +420,9 @@ function buildBank() {
     oninput: () => { const cut = decodeName(encodeName(title.value)); if (cut !== title.value) title.value = cut; change({ name: cut }) } })
   const status = h('p', { class: 'saved' }), back = button(t('undo'), () => step(undo, redo)), forth = button(t('redo'), () => step(redo, undo))
   const save = button(t('savePreset'), run(async () => {
-    clearTimeout(storeTimer)
+    forgetStore()
     await s.dac.putPreset(s.slot, s.preset)
+    await sending
     const where = await s.dac.save()
     s.saved = true
     toast(t(where === 'flash' ? 'savedFlash' : 'savedRam'))
@@ -459,7 +506,7 @@ const PANELS = {
         build()
       }))) : null,
       h('div', { class: 'group' }, param('loud', 'loud', x => (x ? t('percent', x) : t('off')), { hint: t('loudHint') }),
-        bind(slider({ label: t('cap'), hint: t('capHint'), limits: [0, 60, 1, 0], format: x => (x ? t('db', `−${x}`) : t('capOff')), input: run(x => setGlobal('cap', 2 * x)) }), () => s.global.cap / 2)),
+        bind(slider({ label: t('cap'), hint: t('capHint'), limits: [0, 50, 1, 0], format: x => (x ? t('db', `−${x}`) : t('capOff')), input: run(x => setGlobal('cap', 2 * x)) }), () => Math.min(50, s.global.cap / 2))),
       h('div', { class: 'group' }, param('ceiling', 'ceiling', inDb, { hint: t('ceilingHint') }), param('release', 'release', x => t('ms', x))),
     ]
   },
@@ -542,17 +589,32 @@ const PANELS = {
       try { await job() } finally { s.busy = ''; build() }
     })
     const stepBox = (title, text, done, ...children) => h('li', { class: done ? 'done' : '' }, h('h3', {}, t(title)), h('p', { class: 'hint' }, t(text)), h('div', { class: 'row' }, children))
-    const atRom = !!s.rom, known = s.flash?.kind === 'stock' || s.flash?.kind === 'fathom'
+    const atRom = !!s.rom, known = !!s.flash && s.flash.kind !== 'unknown', shelf = s.demo ? (s.demo.shelf ??= {}) : localStorage
+    // The jobs take the page's own hash in the demo, because its flash holds no stock code.
     const write = (last, job) => work('writing', async () => {
-      s.flash.bytes = await job(s.flash.bytes)
-      s.flash.kind = await inspect(s.flash.bytes, s.demo ? await demoHash() : undefined)
+      const rom = s.rom, hash = s.demo ? await demoHash() : undefined
+      s.finished = null
+      try {
+        const bytes = await job(s.flash.bytes, hash)
+        s.flash = { bytes, kind: await inspect(bytes, hash) }
+        s.broken = false // every byte was read back
+      } catch (e) {
+        if (!rom.wrote) throw e
+        // What the flash holds now is unknown until somebody reads it.
+        s.flash = null
+        s.broken = true
+        if (e.code === 'gone') throw new DacError('cut', e.message)
+        throw new DacError('halfway', e.message)
+      }
       s.message = ''
       toast(t(last))
       s.finished = last
     })
+    const kept = s.flash?.kind === 'unknown' && keptBackup(shelf)
     return [
       h('p', {}, t('fwIntro')),
-      live() && !s.dac.installed ? h('div', { class: 'offer' }, h('p', {}, h('b', {}, t('fwTrial')), ' ', t('fwTrialText')), button(t('stopTrial'), run(async () => { clearTimeout(storeTimer); await s.dac.stop(); build() }))) : null,
+      s.broken && !s.flash && !s.message && !busy ? h('p', { class: 'error', role: 'alert' }, t('e_halfway')) : null,
+      live() && !s.dac.installed ? h('div', { class: 'offer' }, h('p', {}, h('b', {}, t('fwTrial')), ' ', t('fwTrialText')), button(t('stopTrial'), run(async () => { forgetStore(); await s.dac.stop(); build() }))) : null,
       busy && s.busy !== 'starting' ? h('div', { class: 'offer' }, h('p', { role: 'status' }, t(s.busy === 'writing' ? 'writing' : s.busy === 'reading' ? 'reading' : 'working')), h('progress', { max: 1, value: s.progress })) : null,
       h('ol', { class: 'steps' },
         stepBox('step1', 'step1Text', atRom, button(t('enterUpdate'), run(async () => { s.busy = 'leaving'; build(); await s.dac.enterUpdate() }), { disabled: busy || !s.dac }),
@@ -561,6 +623,8 @@ const PANELS = {
           const bytes = await backup(s.rom, progress), kind = await inspect(bytes, s.demo ? await demoHash(bytes) : undefined)
           s.flash = { bytes, kind }
           s.finished = null
+          if (kind !== 'unknown') s.broken = false
+          if (kind === 'stock') keepBackup(bytes, shelf)
           const name = `black-pearl-${kind}-${new Date().toISOString().slice(0, 10)}.bin`
           if (!s.demo) download(name, bytes)
           toast(t('backupReady', name))
@@ -568,16 +632,17 @@ const PANELS = {
         h('li', { class: s.finished ? 'done' : '' }, h('h3', {}, t('step3')), h('p', { class: 'hint' }, t('step3Text')), h('p', { class: 'warning' }, t('risk')),
           bind(check({ label: t('riskAgree'), enabled: !!s.flash && !busy, input: v => { s.agreed = v; build() } }), () => s.agreed),
           h('div', { class: 'row' },
-            button(t(s.flash?.kind === 'fathom' ? 'update' : 'install'), write('installDone', async bytes => install(s.rom, bytes, s.demo ? demoImage() : await file('firmware/fathom-flash.bin'), progress, s.demo ? await demoHash() : undefined)),
+            button(t(s.flash?.kind === 'fathom' ? 'update' : 'install'), write('installDone', async (bytes, hash) => install(s.rom, bytes, s.demo ? demoImage() : await file('firmware/fathom-flash.bin'), progress, hash)),
               { disabled: busy || !known || !s.agreed, class: s.agreed ? 'main' : '' }),
-            button(t('remove'), write('removeDone', async bytes => restore(s.rom, bytes, null, progress, s.demo ? await demoHash() : undefined)), { disabled: busy || s.flash?.kind !== 'fathom' || !s.agreed }),
+            button(t('remove'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, null, progress, hash)), { disabled: busy || !['fathom', 'interrupted'].includes(s.flash?.kind) || !s.agreed }),
             button(t('restoreFile'), run(async () => {
               const chosen = await openFile('.bin'), saved = new Uint8Array(await chosen.arrayBuffer())
               if (await inspect(saved, s.demo ? await demoHash() : undefined) !== 'stock') { s.message = t('backupBad'); return build() }
-              await write('removeDone', bytes => restore(s.rom, bytes, saved, progress, undefined))()
-            }), { disabled: busy || !s.flash || !s.agreed })),
+              await write('removeDone', (bytes, hash) => restore(s.rom, bytes, saved, progress, hash))()
+            }), { disabled: busy || !s.flash || !s.agreed }),
+            kept && sameUnit(s.flash.bytes, kept) && button(t('restoreKept'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, kept, progress, hash)), { disabled: busy || !s.agreed, class: s.agreed ? 'main' : '' })),
           s.finished && h('p', { class: 'say' }, t(s.finished))),
-        h('li', {}, h('h3', {}, t('step4')), h('div', { class: 'row' }, button(t('reboot'), run(async () => { s.busy = 'leaving'; await s.rom.reboot(); s.busy = '' }), { disabled: busy || !atRom, class: s.finished ? 'main' : '' })))),
+        h('li', {}, h('h3', {}, t('step4')), h('div', { class: 'row' }, button(t('reboot'), run(async () => { s.busy = 'leaving'; await s.rom.reboot(); s.busy = '' }), { disabled: busy || !atRom || s.broken, class: s.finished ? 'main' : '' })))),
       h('p', { class: 'hint' }, t('bypassTip')),
     ]
   },
@@ -592,7 +657,7 @@ function startList() {
 let demoSum
 async function demoHash(bytes) {
   const { sha256 } = await import('./rom.js')
-  if (bytes) demoSum = await sha256((() => { const a = bytes.slice(0, 0x1f170); a.set([0x8b, 0xe7, 0x1f, 0x8e, 0xb1, 0xc3, 0x41, 0x11], 0x14600); return a })())
+  if (bytes) demoSum ??= await sha256((() => { const a = bytes.slice(0, 0x1f170); a.set([0x8b, 0xe7, 0x1f, 0x8e, 0xb1, 0xc3, 0x41, 0x11], 0x14600); return a })())
   return demoSum
 }
 function demoImage() {

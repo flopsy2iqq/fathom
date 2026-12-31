@@ -38,6 +38,7 @@ The service writes the second jump itself after it has prepared the first set of
 - The bass is a low shelf whose gain moves between 0 dB and the chosen boost, so that the boosted bass stays below a set level.
 - The limiter looks 1.3 to 1.5 ms ahead at rates up to 192 kHz and 0.7 ms at 384 kHz. It averages the smallest gain needed inside that window, so it reaches the right gain before a peak leaves the delay.
 - Above 200 kHz the first five active filters, the bass and the limiter run.
+- A filter that goes out of use forgets its state. Otherwise it would release an old bass note as a thump when it returns.
 - A broken filter state (NaN or runaway) is replaced with silence and restarts the engine.
 
 ## Protocol
@@ -59,6 +60,6 @@ The stock firmware drops a report that arrives while it handles the previous one
 | `0x20000` | loader, then the code with its length and checksum |
 | `0x24000`, `0x25000` | two copies of the presets, written in turn |
 
-Stock 0.6 fills `0x1f170`–`0x36fff` with zeros. The loader first puts the stock instructions back into RAM. It then checks that Play is not held and that the checksum fits, copies the code and installs the main loop jump. In every other case plain stock firmware runs. The loader also adds Next and Previous Track to the HID descriptor in RAM, in place of an unused report.
+Stock 0.6 fills `0x1f170`–`0x36fff` with zeros. The loader first puts the stock instructions back into RAM. It then checks that Play is not held and that the checksum fits, copies the code and installs the main loop jump. In every other case plain stock firmware runs. The presets are read through the stock flash reader at `0x4720`, because the data cache keeps old contents of the mapped flash after a write. The loader also adds Next and Previous Track to the HID descriptor in RAM, in place of an unused report.
 
 Writing goes through the converter chip's own boot ROM, which appears as `USB20` (`0666:0888`) after the stock command `4b 01 ff`. Any exception in the stock firmware ends in the same mode.

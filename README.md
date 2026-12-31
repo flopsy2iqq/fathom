@@ -74,7 +74,7 @@ What the installer does to keep that risk small:
 
 The last case was tested by placing an erased instruction in the running main loop: the DAC restarted into `USB20` on its own, and a restart brought the stock firmware back.
 
-The repository contains no TRN firmware. Your own backup is the only copy, so keep it.
+The repository contains no TRN firmware. Your own backup is the only source for it, so keep the file. The browser that made the backup also remembers it and offers it when the flash is damaged.
 
 ## Build
 
