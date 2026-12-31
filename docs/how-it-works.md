@@ -32,10 +32,10 @@ The service writes the second jump itself after it has prepared the first set of
 
 ## Signal path
 
-`input gain and channel matrix → ten bands and subsonic filter → dynamic bass and overtones → crossfeed → limiter`
+`input gain and channel matrix → ten bands → elastic low shelf → crossfeed → limiter`
 
 - Filters are trapezoidal state variable filters (A. Simper). They stay accurate in single precision at 20 Hz and 384 kHz.
-- The bass is a low shelf whose gain moves between 0 dB and the chosen boost, so that the boosted bass stays below a set level.
+- The strongest low shelf of a preset is elastic: its gain moves between 0 dB and the chosen value, so that the boosted bass stays below −1.5 dBFS. The page writes that band as switched off and passes it in the bass fields, with its number at offset 104 of the parameters. At full gain it has exactly the shape of an ordinary low shelf.
 - The limiter looks 1.3 to 1.5 ms ahead at rates up to 192 kHz and 0.7 ms at 384 kHz. It averages the smallest gain needed inside that window, so it reaches the right gain before a peak leaves the delay.
 - Above 200 kHz the first five active filters, the bass and the limiter run.
 - A filter that goes out of use forgets its state. Otherwise it would release an old bass note as a thump when it returns.

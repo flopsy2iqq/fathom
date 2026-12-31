@@ -1,5 +1,5 @@
-// A black pearl in dark water, drawn by one fragment shader. The light behind the pearl follows the
-// level, and every beat sends a ring over the water.
+// A black pearl in dark water, drawn by one fragment shader. The light behind the pearl grows while
+// Fathom starts, and slow rings cross the water.
 const RINGS = 6
 const VERTEX = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}'
 const FRAGMENT = `precision highp float;
@@ -52,7 +52,7 @@ void main(){
 
 export function scene(canvas) {
   const gl = canvas.getContext('webgl', { alpha: false, antialias: false, powerPreference: 'low-power' })
-  const nothing = { feed() {}, show() {} }
+  const nothing = { light() {}, show() {} }
   if (!gl) return nothing
   const program = gl.createProgram()
   for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
@@ -71,7 +71,7 @@ export function scene(canvas) {
   const at = Object.fromEntries(['size', 'time', 'glow', 'rings'].map(name => [name, gl.getUniformLocation(program, name)]))
 
   const calm = matchMedia('(prefers-reduced-motion: reduce)'), rings = Array.from({ length: RINGS }, () => ({ at: -99, strength: 0 }))
-  let on = false, next = 0, last = 0, glow = 0, level = 0, mean = 0, heard = -99, quality = 1, slow = 0
+  let on = false, next = 0, last = 0, glow = 0, level = 0, quality = 1, slow = 0
   const ring = (now, strength) => { rings[next++ % RINGS] = { at: now, strength } }
   function draw(ms) {
     if (!on) return
@@ -84,10 +84,7 @@ export function scene(canvas) {
     if (slow > 40 && quality > 0.5) { quality -= 0.25; slow = 0 }
     const scale = Math.min(devicePixelRatio, 1.5) * quality, w = Math.round(canvas.clientWidth * scale), h = Math.round(canvas.clientHeight * scale), now = ms / 1000
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
-    if (now - heard > 1.5) {
-      level = 0
-      if (!calm.matches && now - Math.max(...rings.map(r => r.at)) > 3.6) ring(now, 0.05)
-    }
+    if (!calm.matches && now - Math.max(...rings.map(r => r.at)) > (level ? 0.7 : 3.6)) ring(now, level ? 0.13 : 0.05)
     glow += (level - glow) * 0.14
     gl.viewport(0, 0, w, h)
     gl.uniform2f(at.size, w, h)
@@ -97,14 +94,7 @@ export function scene(canvas) {
     gl.drawArrays(gl.TRIANGLES, 0, 3)
   }
   return {
-    // level: 0..1, bass: the current boost as a share of the largest one
-    feed(value, bass) {
-      const now = performance.now() / 1000
-      if (value > 0) heard = now
-      if (!calm.matches && value - mean > 0.05 && now - Math.max(...rings.map(r => r.at)) > 0.28) ring(now, 0.06 + 0.16 * bass)
-      mean += (value - mean) * 0.25
-      level = value
-    },
+    light(share) { level = share },
     show(yes) {
       if (yes && !on) { on = true; requestAnimationFrame(draw) }
       on = yes

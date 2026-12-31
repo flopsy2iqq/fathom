@@ -1,8 +1,10 @@
-import { Chart } from './chart.js'
+import { Chart, el } from './chart.js'
 import { APP, Dac, DacError, PRESETS, hasReport } from './dac.js'
-import { LIMITS, LOUD, TYPES, bassAt, clean, encodeName, decodeName, formatEq, fromLink, parseEq, toLink, clamp } from './dsp.js'
+import { LIMITS, LOUD, TYPES, BAND_LIMITS, clean, clamp, decodeName, encodeName, formatEq, fromLink, hasGain, mainShelf, parseEq, roomFor, shelfAt, toLink, works } from './dsp.js'
+import { fit, level, measurement, parseCurve, parseList, resample, search } from './fit.js'
 import { ROM, Rom, backup, inspect, install, keepBackup, keptBackup, restore, sameUnit } from './rom.js'
 import { scene } from './scene.js'
+import { TARGETS } from './targets.js'
 import { TEXT } from './text.js'
 import { button, check, download, h, openFile, select, slider } from './ui.js'
 
@@ -18,24 +20,21 @@ const decimal = x => (lang === 'ru' ? String(x).replace('.', ',') : String(x))
 const inDb = x => t('db', `${x > 0 ? '+' : x < 0 ? '−' : ''}${decimal(Math.abs(x).toFixed(1).replace(/\.0$/, ''))}`)
 
 // Starting points
-const band = (type, hz, db, q) => ({ on: true, type, hz, db, q })
+const band = (type, hz, db, q) => ({ type, hz, db, q })
 const STARTS = {
   flat: { led: 4 },
-  punch: { led: 3, bass: 5, bassHz: 130, bassLimit: -3, subsonic: 25, bands: [band('peak', 280, -1.5, 1)] },
-  deep: { led: 6, bass: 8, bassHz: 85, harm2: 10, bands: [band('peak', 220, -1.5, 0.9)] },
-  abyss: { led: 5, bass: 13, bassHz: 75, bassLimit: -1, harm2: 20, harm3: 10, subsonic: 18, bands: [band('peak', 190, -2, 0.8)] },
-  night: { led: 1, bass: 3, bassHz: 100, loud: 80, cross: 30 },
-  speakers: { led: 2, bass: 4, bassHz: 100, cross: 60, width: 115 },
-  speech: { led: 7, subsonic: 40, bands: [band('low', 160, -4, 0.7), band('peak', 2500, 3, 0.9)] },
+  lower: { led: 6, bands: [band('low', 105, 8, 0.7), band('peak', 220, -1.5, 0.9)] },
+  night: { led: 1, loud: 80, cross: 30 },
+  speakers: { led: 2, cross: 60, width: 115 },
+  speech: { led: 7, bands: [band('highpass', 40, 0, 0.7), band('low', 160, -4, 0.7), band('peak', 2500, 3, 0.9)] },
 }
 const starting = key => clean({ name: t(key), ...STARTS[key] })
-const ORDER = ['deep', 'abyss', 'punch', 'night', 'speakers', 'speech', 'flat']
 
 const state = {
   link: null, dac: null, rom: null, demo: null, busy: '', progress: 0, message: '',
-  slot: 0, presets: [starting('deep'), ...Array(PRESETS - 1).fill(null)], preset: null, saved: true, flat: false, rate: 48000, volume: 0,
+  slot: 0, presets: [starting('flat'), ...Array(PRESETS - 1).fill(null)], preset: null, saved: true, flat: false, rate: 48000, volume: 0,
   global: { active: 0, light: 0, click1: 1, click2: 0, click3: 0, hold: 0, cap: 0, bassLevel: 2 }, stock: null,
-  view: 'sound', tab: memory.tab ?? 'bass', test: null, flash: null, agreed: false, finished: null,
+  view: 'start', auto: null, test: null, flash: null, agreed: false, finished: null,
   broken: false, // a write failed and the flash was not read since
   updating: false, // the DAC left for the boot ROM
 }
@@ -180,7 +179,6 @@ async function attach(device) {
     state.dac = null
     state.flash = state.finished = null
     state.agreed = false
-    state.tab = 'firmware'
     state.updating = false
     build()
     await state.rom.hello()
@@ -203,14 +201,20 @@ async function enter() {
   state.presets = dac.presets
   const used = state.presets.filter(Boolean), fresh = used.length === 1 && used[0].name === 'Flat'
   if (fresh) {
-    // A fresh start. Bring back the presets of the last trial, or offer something in every slot.
-    const bank = !state.demo && Array.isArray(memory.bank) ? memory.bank.map(p => p && clean(p)) : await firstBank()
+    // A fresh start. Bring back the presets of the last trial, or offer some to begin with.
+    const mine = !state.demo && memory.version === 2 && Array.isArray(memory.bank), first = !mine && await firstBank()
+    const bank = mine ? memory.bank.map(p => p && clean(p)) : first.bank
     for (const [i, p] of bank.entries()) await dac.putPreset(i, p)
     for (const [name, value] of Object.entries(state.demo ? {} : memory.global ?? {})) if (name !== 'active' && Number.isInteger(value)) await dac.setGlobal(name, value)
-    await dac.choose(bank[memory.global?.active] ? memory.global.active : 0)
+    const active = mine ? memory.global?.active : first.active
+    await dac.choose(bank[active] ? active : 0)
   }
+  // The first version had a separate bass level for the button. Now the bass is part of the equalizer.
+  if (dac.global.bassLevel !== 2) await dac.setGlobal('bassLevel', 2)
+  for (const name of ['click1', 'click2', 'click3', 'hold']) if (dac.global[name] === BASS_STEP) await dac.setGlobal(name, 0)
   state.global = { ...dac.global }
   pick(state.global.active)
+  state.view = 'eq'
   state.saved = true
   undo = []
   if (shared) change(shared)
@@ -219,23 +223,29 @@ async function enter() {
   if (fresh && dac.installed) await dac.save().catch(e => { state.saved = false; fail(e) })
 }
 async function firstBank() {
-  const bank = [...ORDER.map(starting), null], old = await state.dac.stockEq()
-  if (old.some(b => b.on)) bank[PRESETS - 1] = clean({ name: t('oldEq'), bands: old })
-  return bank
+  const bank = [starting('flat')], old = await state.dac.stockEq()
+  // What the listener is used to comes first: the preset of an older version of this page, or the stock equalizer.
+  const last = !state.demo && memory.bank?.[memory.global?.active]
+  if (last) bank.push(clean(last))
+  if (old.some(b => b.on)) bank.push(clean({ name: t('oldEq'), bands: old }))
+  const active = bank.length > 1 ? 1 : 0
+  bank.push(...Object.keys(STARTS).slice(1).map(starting))
+  return { active, bank: Array.from({ length: PRESETS }, (_, i) => bank[i] ?? null) }
 }
 function keepBank() {
-  if (live() && !state.demo) remember({ bank: state.presets, global: state.global })
+  if (live() && !state.demo) remember({ version: 2, bank: state.presets, global: state.global })
 }
 function pick(i) {
   state.slot = state.global.active = i
   state.preset = state.presets[i] ?? clean()
+  state.auto = null
   undo = []
   redo = []
 }
 function drop() {
   state.dac?.lost()
   state.rom?.lost()
-  Object.assign(state, { link: null, dac: null, rom: null, test: null, flat: false, busy: '' })
+  Object.assign(state, { link: null, dac: null, rom: null, test: null, auto: null, flat: false, busy: '' })
 }
 const start = run(async () => {
   Object.assign(state, { busy: 'starting', message: '' })
@@ -244,7 +254,7 @@ const start = run(async () => {
     const blob = state.demo ? demoBlob() : await file('firmware/fathom.bin')
     await state.dac.start(blob, progress)
     await enter()
-  } finally { state.busy = '' }
+  } finally { state.busy = ''; pearl.light(0) }
   build()
 })
 async function file(path) {
@@ -281,6 +291,7 @@ function listen(target) {
 }
 function progress(x) {
   state.progress = clamp(x, 0, 1)
+  pearl.light(state.progress)
   const bar = document.querySelector('progress')
   if (bar) bar.value = state.progress
 }
@@ -292,7 +303,6 @@ function takeShared() {
 }
 
 // ---- meters --------------------------------------------------------------------------------
-const level = {}
 async function meter() {
   if (meter.on) return
   meter.on = true
@@ -326,10 +336,8 @@ async function meter() {
 }
 let status = ''
 function hear(m) {
-  const share = clamp(1 + 20 * Math.log10(Math.max(m.output, 1e-6)) / 48, 0, 1), held = Math.min(1, m.reduction)
-  pearl.feed(m.playing ? share : 0, state.flat ? 0 : state.preset.bass / LIMITS.bass[1])
-  status = m.playing ? [t('rateMeter', decimal(+(m.rate / 1000).toFixed(1))), t('loadMeter', Math.round(100 * m.load)),
-    held < 0.944 ? t('held', decimal((20 * Math.log10(held)).toFixed(1)).replace('-', '−')) : ''].filter(Boolean).join(', ') : t('noSound')
+  const held = Math.min(1, m.reduction)
+  status = m.playing ? [t('rateMeter', decimal(+(m.rate / 1000).toFixed(1))), held < 0.944 ? t('held', decimal((20 * Math.log10(held)).toFixed(1)).replace('-', '−')) : ''].filter(Boolean).join(', ') : t('noSound')
   const line = $('status')
   if (line && line.textContent !== status) line.textContent = status
 }
@@ -339,40 +347,26 @@ let bindings = []
 const bind = (control, read) => { bindings.push(() => control.show(read())); return control.node }
 const param = (key, label, format, more = {}) =>
   bind(slider({ label: t(label), limits: LIMITS[key], format, input: v => change({ [key]: v }), ...more }), () => state.preset[key])
-const more = (label, ...children) => h('details', {}, h('summary', {}, t(label)), h('div', { class: 'group' }, children))
 const live = () => state.dac?.state === 'fathom'
 
 const pearl = scene($('scene'))
 const chart = new Chart(h('div', { id: 'plot' }), {
   move: changeBand,
-  bass: changes => change(changes),
-  add: addBand,
-  remove: removeBand,
   select: id => { if (chart.selected !== id) { chart.selected = id; refresh() } },
 }, t)
-function addBand(hz, db) {
-  const i = state.preset.bands.findIndex(b => !b.on)
-  if (i < 0) return toast(t('bandsFull'))
-  chart.selected = i
-  changeBand(i, { on: true, type: 'peak', hz, db, q: 1 })
-}
-function removeBand(i) {
-  chart.selected = null
-  changeBand(i, { on: false })
-}
 
 function refresh() {
-  const p = state.preset
+  const p = state.preset, a = state.auto
   const extra = live() ? Math.min(p.loud / 10, p.loud / 200 * state.volume / 2) : 0
-  chart.draw(p, { rate: state.rate, flat: state.flat && !state.test, extraBass: extra })
+  chart.draw(p, { rate: state.rate, flat: state.flat && !state.test, extraBass: extra, fitting: a?.measured ? level(a.measured, a.target, a.low, a.high) : null })
   for (const update of bindings) update()
 }
 
 // The sections that make sense right now. The first one is the fallback.
 function views() {
   const s = state
-  if (s.rom || !s.dac && (s.updating || s.broken)) return ['settings']
-  return live() && s.busy !== 'starting' ? ['sound', 'eq', 'settings'] : s.dac ? ['sound', 'settings'] : ['sound']
+  if (s.rom || !s.dac && (s.updating || s.broken)) return ['firmware']
+  return live() && s.busy !== 'starting' ? ['eq', 'settings', 'firmware'] : s.dac ? ['start', 'firmware'] : ['start']
 }
 const show = view => { state.view = view; build() }
 
@@ -385,7 +379,7 @@ function buildBar(open) {
 }
 function buildActions() {
   const s = state, bar = $('actions')
-  bar.hidden = !live() || !!s.busy || !!s.test
+  bar.hidden = !live() || !!s.busy || !!s.test || !!s.auto || s.view === 'firmware'
   if (bar.hidden) return
   const compare = button('', run(async () => { s.flat = !s.flat; refresh(); await s.dac.bypass(s.flat) }), { id: 'compare' })
   const back = button(t('undo'), () => step(undo, redo), { id: 'undo' }), save = button(t('savePreset'), run(savePresets), { id: 'save', class: 'main' })
@@ -395,7 +389,7 @@ function buildActions() {
     back.hidden = !undo.length
     save.hidden = s.saved
   })
-  bar.replaceChildren(compare, back, save)
+  bar.replaceChildren(...[s.view === 'eq' && button(t('autoEq'), openAuto, { id: 'auto', class: 'line' }), h('span', { class: 'space' }), compare, back, save].filter(Boolean))
 }
 async function savePresets() {
   forgetStore()
@@ -421,79 +415,180 @@ async function choose(i) {
   send()
 }
 
-function soundView() {
+function startView() {
   const s = state
   if (s.busy === 'starting') return [h('h2', {}, t('starting')), h('progress', { max: 1, value: s.progress })]
   if (!s.link) {
     return [h('h2', {}, t('connectTitle')), h('p', {}, t(navigator.hid ? 'welcome' : 'noHid')),
       h('div', { class: 'row' }, navigator.hid && button(t('connect'), run(connect), { class: 'main' }), button(t('demo'), run(startDemo)))]
   }
-  if (!live()) return s.dac?.state === 'stock' ? [h('h2', {}, t('found')), h('p', {}, t('startTrialWhy')), h('div', { class: 'row' }, button(t('startTrial'), start, { class: 'main' }))] : []
-
-  const number = h('output', { class: 'number', for: 'bass' }), [min, max, stepBy, normal] = LIMITS.bass
-  const range = h('input', { type: 'range', id: 'bass', min, max, step: stepBy, 'aria-label': t('bass'),
-    oninput: () => change({ bass: +range.value }), ondblclick: () => change({ bass: normal }) })
-  bindings.push(() => {
-    const db = s.preset.bass
-    range.value = db
-    range.style.setProperty('--at', `${100 * (db - min) / (max - min)}%`)
-    range.setAttribute('aria-valuetext', inDb(db))
-    number.textContent = db ? `+${decimal(db)}` : '0'
-    number.classList.toggle('off', s.flat)
-  })
-  const free = s.presets.indexOf(null)
-  return [
-    h('p', { class: 'dial' }, number, h('span', {}, t('bassUnit'))), range,
-    h('div', { class: 'presets', role: 'group', 'aria-label': t('presets') }, s.presets.map((p, i) => {
-      if (!p) return null
-      const b = button('', run(() => choose(i)), { id: `preset-${i}`, 'aria-pressed': String(i === s.slot) })
-      bindings.push(() => { b.textContent = s.presets[i]?.name || i + 1 })
-      return b
-    }), free >= 0 && button('+', run(() => choose(free)), { 'aria-label': t('newPreset'), title: t('newPreset') })),
-  ]
+  return s.dac?.state === 'stock' ? [h('h2', {}, t('found')), h('p', {}, t('startTrialWhy')), h('div', { class: 'row' }, button(t('startTrial'), start, { class: 'main' }))] : []
 }
 
-function eqView() {
-  const chosen = () => { const i = chart.selected; return Number.isInteger(i) && state.preset.bands[i].on ? i : -1 }
-  const cell = (key, label, min, max, stepBy) => {
-    const input = h('input', { type: 'number', id: `band-${key}`, min, max, step: stepBy, onchange: () => { if (input.value !== '') changeBand(chosen(), { [key]: clamp(+input.value, min, max) }) } })
-    bindings.push(() => { if (chosen() >= 0 && input !== document.activeElement) input.value = +state.preset.bands[chosen()][key].toFixed(2) })
-    return h('label', {}, t(label), input)
-  }
-  const type = h('select', { id: 'band-type', onchange: () => changeBand(chosen(), { type: type.value }) }, TYPES.map(k => h('option', { value: k }, t(k))))
-  const editor = h('div', { class: 'editor' }, h('label', {}, t('type'), type), cell('hz', 'frequency', 20, 20000, 1), cell('db', 'gain', -15, 15, 0.5), cell('q', 'q', 0.1, 10, 0.1),
-    button(t('removeBand'), () => removeBand(chosen())))
-  const help = h('p', { class: 'hint' }, t('chartHelp')), fast = h('p', { class: 'hint' }, t('fast'))
-  bindings.push(() => {
-    editor.hidden = chosen() < 0
-    help.hidden = !editor.hidden
-    fast.hidden = state.rate <= 200000
-    if (chosen() >= 0) type.value = state.preset.bands[chosen()].type
-  })
-  return [
-    chart.host,
-    h('div', { class: 'under' }, editor, help, button(t('addBand'), () => addBand(1000, 3), { id: 'add' })),
-    fast,
-    more('more', param('pre', 'pre', inDb, { hint: t('preHint') }),
-      h('div', { class: 'row' }, button(t('importEq'), importEq), button(t('exportEq'), () => download(`${state.preset.name || 'fathom'}.txt`, formatEq(state.preset), 'text/plain')),
-        button(t('fromStock'), run(async () => change({ bands: await state.dac.stockEq(), pre: 0 }))), button(t('resetEq'), () => change({ bands: [], pre: 0 })))),
-  ]
+// ---- equalizer -----------------------------------------------------------------------------
+const SHAPES = { peak: 'M1 14C8 14 9 3 13 3S18 14 25 14', low: 'M1 4H6C13 4 12 13 19 13H25', high: 'M1 13H7C14 13 13 4 20 4H25',
+  lowpass: 'M1 5H12C18 5 20 9 22 15', highpass: 'M4 15C6 9 8 5 14 5H25', notch: 'M1 4H8C12 4 12 14 13 14S14 4 18 4H25' }
+function presetRow() {
+  const s = state, free = s.presets.indexOf(null)
+  return h('div', { class: 'presets', role: 'group', 'aria-label': t('presets') }, s.presets.map((p, i) => {
+    if (!p) return null
+    if (i !== s.slot) return button(p.name || String(i + 1), run(() => choose(i)), { id: `preset-${i}` })
+    // The name of the current preset is a field, so renaming needs no menu.
+    const title = h('input', { type: 'text', id: 'name', maxLength: 24, spellcheck: false, autocomplete: 'off', 'aria-label': t('presetName'), title: t('presetName'),
+      oninput: () => { const cut = decodeName(encodeName(title.value)); if (cut !== title.value) title.value = cut; change({ name: cut }) } })
+    bindings.push(() => { if (title !== document.activeElement) title.value = s.preset.name; title.size = Math.max(3, title.value.length) })
+    return title
+  }), free >= 0 && button('+', run(() => choose(free)), { 'aria-label': t('newPreset'), title: t('newPreset') }))
 }
-
-const PANELS = {
-  bass() {
-    const left = h('p', { class: 'hint' })
+function bandTable() {
+  const heads = h('div', { class: 'band heads', 'aria-hidden': 'true' }, ['type', 'frequency', 'gain', 'q'].map(key => h('span', {}, t(key))))
+  return h('div', { class: 'bands' }, heads, state.preset.bands.map((_, i) => {
+    const now = () => state.preset.bands[i], label = key => `${t('band')} ${i + 1}, ${t(key)}`
+    const pickThis = () => { if (chart.selected !== i) { chart.selected = i; refresh() } }
+    const cell = (key, name, stepBy, digits) => {
+      const [min, max] = BAND_LIMITS[key], input = h('input', { type: 'number', min, max, step: stepBy, 'aria-label': label(name), class: key, onfocus: pickThis,
+        oninput: () => { if (input.value !== '' && input.checkValidity()) changeBand(i, { [key]: +input.value }) },
+        onchange: () => { if (input.value !== '') changeBand(i, { [key]: clamp(+input.value, min, max) }); input.value = +now()[key].toFixed(digits) } })
+      bindings.push(() => { if (input !== document.activeElement) input.value = +now()[key].toFixed(digits); if (key === 'db') input.disabled = !hasGain(now()) })
+      return input
+    }
+    const path = el('path'), type = h('select', { 'aria-label': label('type'), onfocus: pickThis, onchange: () => changeBand(i, { type: type.value, q: hasGain({ type: type.value }) && type.value === 'peak' ? 1 : 0.7 }) },
+      TYPES.map(k => h('option', { value: k }, t(k))))
+    const row = h('div', { class: 'band' }, h('span', { class: 'shape' }, el('svg', { viewBox: '0 0 26 18', 'aria-hidden': 'true' }, path), type),
+      cell('hz', 'frequency', 1, 0), cell('db', 'gain', 0.1, 1), cell('q', 'q', 0.01, 2))
     bindings.push(() => {
-      const p = state.preset, rest = bassAt(p, LOUD)
-      left.textContent = p.bass ? (rest >= p.bass ? t('bassFull') : t('bassNow', inDb(rest))) : ''
+      type.value = now().type
+      type.title = t(now().type)
+      path.setAttribute('d', SHAPES[now().type])
+      row.classList.toggle('idle', !works(now()))
+      row.classList.toggle('selected', chart.selected === i)
     })
-    return [
-      h('div', { class: 'group' }, param('bass', 'boost', inDb), param('bassHz', 'bassHz', x => t('hz', x), { hint: t('bassHzHint') }), param('harm2', 'harm2', x => t('percent', x), { hint: t('harmHint') })), left,
-      more('fine', param('bassLimit', 'bassLimit', inDb, { hint: t('bassLimitHint') }), param('subsonic', 'subsonic', x => (x < 5 ? t('off') : t('hz', x)), { hint: t('subsonicHint') }),
-        param('harm3', 'harm3', x => t('percent', x)), param('harmHz', 'harmHz', x => t('hz', x)),
-        param('bassAttack', 'bassAttack', x => t('ms', x)), param('bassRelease', 'bassRelease', x => t('ms', x))),
-    ]
-  },
+    return row
+  }))
+}
+function eqView() {
+  if (state.auto) return [chart.host, autoPanel()]
+  const [min, max, stepBy] = LIMITS.pre
+  const pre = h('input', { type: 'number', id: 'pre', min, max, step: stepBy, oninput: () => { if (pre.value !== '' && pre.checkValidity()) change({ pre: +pre.value }) } })
+  const auto = button(t('auto'), () => change({ pre: roomFor(state.preset) }), { id: 'room', title: t('autoHint') }), note = h('p', { class: 'hint' })
+  bindings.push(() => {
+    const p = state.preset, main = mainShelf(p), rest = shelfAt(p, LOUD)
+    if (pre !== document.activeElement) pre.value = p.pre
+    auto.hidden = p.pre === roomFor(p)
+    note.textContent = [main >= 0 && rest < p.bands[main].db - 0.05 ? t('shelfNow', inDb(Math.round(10 * rest) / 10), inDb(p.bands[main].db)) : '', state.rate > 200000 ? t('fast') : ''].filter(Boolean).join(' ')
+  })
+  return [presetRow(), chart.host, bandTable(),
+    h('div', { class: 'under' }, h('label', { for: 'pre' }, t('pre')), pre, auto, note, h('span', { class: 'space' }),
+      button(t('importEq'), importEq), button(t('exportEq'), () => download(`${state.preset.name || 'fathom'}.txt`, formatEq(state.preset), 'text/plain')),
+      button(t('share'), run(async () => { await navigator.clipboard.writeText(`${location.origin}${location.pathname}#p=${toLink(state.preset)}`); toast(t('shared')) })),
+      button(t('resetEq'), () => change({ bands: [], pre: 0 })))]
+}
+
+// ---- fitting to a headphone ----------------------------------------------------------------
+let phones = null
+function openAuto() {
+  const kept = memory.fit ?? {}
+  state.flat = false
+  if (live()) state.dac.bypass(false).catch(fail)
+  state.auto = { before: state.preset, text: '', note: '', phone: null, measured: null, target: null, low: kept.low ?? 0, high: kept.high ?? 0 }
+  if (kept.measured) usePhone(kept.phone, kept.measured)
+  build()
+  $('find')?.focus()
+  phones ??= file('phones.txt').then(bytes => parseList(new TextDecoder().decode(bytes))).catch(() => { phones = null; throw new DacError('offline') })
+  phones.then(() => { if (state.auto) build() }, fail)
+}
+function usePhone(phone, measured) {
+  const a = state.auto, fits = TARGETS.filter(x => !phone.ear || x.ear === phone.ear)
+  Object.assign(a, { phone, measured, note: '', targets: fits })
+  setTarget(fits.find(x => x.name === memory.fit?.target) ?? fits[0])
+}
+function setTarget(target) {
+  Object.assign(state.auto, { targetName: target.name, target: target.db.map(x => x / 10) })
+  fitNow()
+}
+function fitNow() {
+  const a = state.auto, { measured, target } = level(a.measured, a.target, a.low, a.high), bands = fit(measured, target)
+  a.fitted = true
+  setPreset({ ...state.preset, bands, pre: roomFor(clean({ bands })) })
+  remember({ fit: { phone: a.phone, measured: a.measured.map(x => +x.toFixed(2)), target: a.targetName, low: a.low, high: a.high } })
+}
+const fitSoon = () => { refresh(); clearTimeout(fitSoon.timer); fitSoon.timer = setTimeout(() => { if (state.auto?.measured) fitNow() }, 120) }
+async function closeAuto(keep) {
+  const s = state, { before, fitted, phone } = s.auto, result = s.preset, free = s.presets.indexOf(null)
+  clearTimeout(fitSoon.timer)
+  s.auto = null
+  if (keep && fitted) {
+    const name = decodeName(encodeName(phone.name))
+    if (free >= 0 && before.name !== name) {
+      // The result gets a preset of its own, and the one it started from returns to what it was.
+      s.preset = s.presets[s.slot] = before
+      s.presets[free] = clean({ ...result, name })
+      await s.dac.putPreset(free, s.presets[free])
+      s.saved = false
+      return choose(free)
+    }
+    undo.push(before)
+    lastEdit = ''
+  } else if (fitted) setPreset(before)
+  build()
+}
+// Many earphones have more lows than any target on purpose. One click keeps them.
+function keepLow() {
+  const a = state.auto, { measured, target } = level(a.measured, a.target), deep = measured.map((x, i) => x - target[i]).slice(9, 25)
+  const more = Math.min(12, Math.round(2 * deep.reduce((x, y) => x + y) / deep.length) / 2)
+  if (more < 2) return null
+  const row = h('div', { class: 'keep' }, h('p', { class: 'hint' }, t('moreLow', inDb(more))), button(t('keepLow'), () => { a.low = more; fitSoon() }))
+  bindings.push(() => { row.hidden = a.low >= more })
+  return row
+}
+function autoPanel() {
+  const a = state.auto
+  const own = async () => {
+    const chosen = await openFile('.txt,.csv,text/plain'), points = parseCurve(await chosen.text())
+    if (!points) { a.note = t('badCurve'); return build() }
+    return { name: chosen.name.replace(/\.\w+$/, ''), curve: resample(points) }
+  }
+  const finish = h('div', { class: 'row' }, button(t('ready'), run(() => closeAuto(true)), { class: 'main', disabled: !a.measured }), button(t('cancel'), run(() => closeAuto(false))))
+  if (!a.measured) {
+    const results = h('ul', { class: 'found' })
+    const list = run(async () => {
+      const all = phones && await phones.catch(() => null)
+      if (!all) return
+      const hits = search(all, a.text)
+      results.replaceChildren(...hits.map(p => h('li', {}, h('button', { type: 'button', onclick: run(async () => {
+        a.note = t('loading')
+        build()
+        const curve = await measurement(p)
+        if (state.auto !== a) return
+        if (!curve) { a.note = t('noCurve'); return build() }
+        usePhone({ name: p.name, by: p.site.by, ear: p.site.ear }, curve)
+        build()
+      }) }, p.name, h('span', {}, p.site.by)))))
+      if (a.text.trim() && !hits.length) results.append(h('li', { class: 'hint' }, t('notFound')))
+    })
+    const find = h('input', { type: 'text', id: 'find', placeholder: t('findHint'), 'aria-label': t('find'), autocomplete: 'off', spellcheck: false, value: a.text, oninput: () => { a.text = find.value; list() } })
+    list()
+    return h('section', { class: 'auto' }, h('div', {}, h('h2', {}, t('autoEq')), find, a.note && h('p', { class: 'hint', role: 'status' }, a.note), results),
+      h('div', {}, h('p', { class: 'hint' }, t('autoWhy')), h('div', { class: 'row' }, button(t('ownCurve'), run(async () => { const mine = await own(); if (mine) { usePhone({ name: mine.name }, mine.curve); build() } })), button(t('cancel'), run(() => closeAuto(false))))))
+  }
+  const names = [...a.targets.map(x => x.name), ...(a.targets.some(x => x.name === a.targetName) ? [] : [a.targetName])]
+  const target = h('select', { id: 'target', onchange: run(async () => {
+    const known = a.targets[target.selectedIndex]
+    if (target.value === '+') { const mine = await own(); if (mine) setTarget({ name: mine.name, db: mine.curve.map(x => 10 * x) }) } else if (known) setTarget(known)
+    build()
+  }) }, names.map(name => h('option', { value: name }, name)), h('option', { value: '+' }, t('ownTarget')))
+  target.value = a.targetName
+  const taste = (key, label, hint) => bind(slider({ label: t(label), hint: t(hint), limits: [-12, 12, 0.5, 0], format: inDb, input: v => { a[key] = v; fitSoon() } }), () => a[key])
+  return h('section', { class: 'auto' },
+    h('div', {}, h('ul', { class: 'legend' }, h('li', {}, t('lineResult')), h('li', {}, t('lineTarget')), h('li', {}, t('lineHeadphone'))),
+      h('div', { class: 'chosen' }, h('h2', {}, a.phone.name), a.phone.by && h('p', { class: 'hint' }, t('measuredBy', a.phone.by)), button(t('otherPhone'), () => { a.measured = null; build(); $('find').focus() })),
+      finish),
+    h('div', { class: 'group' }, h('div', { class: 'control pick' }, h('label', { for: 'target' }, t('target')), target), taste('low', 'tasteLow', 'tasteHint'), keepLow(), taste('high', 'tasteHigh', 'tasteHighHint')))
+}
+
+// ---- settings ------------------------------------------------------------------------------
+const BASS_STEP = 9 // an action of the firmware that this page no longer offers
+const SECTIONS = {
   volume() {
     const s = state, offset = s.stock?.offset
     return [
@@ -503,59 +598,46 @@ const PANELS = {
         s.stock = await s.dac.stockSettings()
         build()
       }))) : null,
-      h('div', { class: 'group' },
-        bind(slider({ label: t('cap'), hint: t('capHint'), limits: [0, 50, 1, 0], format: x => (x ? t('db', `−${x}`) : t('capOff')), input: run(x => setGlobal('cap', 2 * x)) }), () => Math.min(50, s.global.cap / 2)),
-        param('loud', 'loud', x => (x ? t('percent', x) : t('off')), { hint: t('loudHint') })),
-      more('fine', param('ceiling', 'ceiling', inDb, { hint: t('ceilingHint') }), param('release', 'release', x => t('ms', x))),
+      bind(slider({ label: t('cap'), hint: t('capHint'), limits: [0, 50, 1, 0], format: x => (x ? t('db', `−${x}`) : t('capOff')), input: run(x => setGlobal('cap', 2 * x)) }), () => Math.min(50, s.global.cap / 2)),
+      param('loud', 'loud', x => (x ? t('percent', x) : t('off')), { hint: t('loudHint') }),
+      param('ceiling', 'ceiling', inDb, { hint: t('ceilingHint') }), param('release', 'release', x => t('ms', x)),
     ]
   },
   space: () => [
-    h('div', { class: 'group' }, param('cross', 'cross', x => (x ? t('percent', x) : t('off')), { hint: t('crossHint') }), param('width', 'width', x => t('percent', x), { hint: t('widthHint') }),
-      param('balance', 'balance', x => (x ? t(x < 0 ? 'balanceLeft' : 'balanceRight', decimal(Math.abs(x))) : t('centre')))),
-    more('fine', param('crossHz', 'crossHz', x => t('hz', x)), bind(check({ label: t('mono'), input: mono => change({ mono }) }), () => state.preset.mono),
-      bind(check({ label: t('swap'), input: swap => change({ swap }) }), () => state.preset.swap)),
+    param('balance', 'balance', x => (x ? t(x < 0 ? 'balanceLeft' : 'balanceRight', decimal(Math.abs(x))) : t('centre'))),
+    param('width', 'width', x => t('percent', x), { hint: t('widthHint') }),
+    param('cross', 'cross', x => (x ? t('percent', x) : t('off')), { hint: t('crossHint') }), param('crossHz', 'crossHz', x => t('hz', x)),
+    bind(check({ label: t('mono'), input: mono => change({ mono }) }), () => state.preset.mono), bind(check({ label: t('swap'), input: swap => change({ swap }) }), () => state.preset.swap),
   ],
   buttons() {
-    const actions = ['none', 'play', 'next', 'previous', 'volUp', 'volDown', 'presetNext', 'presetPrevious', 'bypass', 'bassStep', 'mute', 'voice']
+    const actions = ['none', 'play', 'next', 'previous', 'volUp', 'volDown', 'presetNext', 'presetPrevious', 'bypass', null, 'mute', 'voice']
     const tracks = state.dac.installed
-    const press = name => bind(select({ label: t(name), options: actions.map((k, i) => [i, t(k), !tracks && (i === 2 || i === 3)]), input: run(v => setGlobal(name, v)) }), () => state.global[name])
+    const press = name => bind(select({ label: t(name), options: actions.map((k, i) => k && [i, t(k), !tracks && (i === 2 || i === 3)]).filter(Boolean), input: run(v => setGlobal(name, v)) }), () => state.global[name])
+    return [...['click1', 'click2', 'click3', 'hold'].map(press), h('p', { class: 'hint' }, t('buttonHint'), tracks ? '' : ` ${t('trackHint')}`)]
+  },
+  light() {
     const lamps = h('div', { class: 'lamps', role: 'radiogroup', 'aria-label': t('lightColour') }, COLOURS.map((colour, i) => {
       const b = button('', () => change({ led: i }), { role: 'radio', 'aria-label': `${t('lightColour')} ${i}`, style: `--lamp:${colour === 'none' ? 'transparent' : colour}` })
       bindings.push(() => b.setAttribute('aria-checked', state.preset.led === i))
       return b
     }))
-    return [
-      h('p', { class: 'hint' }, t('buttonHint'), tracks ? '' : ` ${t('trackHint')}`),
-      h('div', { class: 'group' }, ['click1', 'click2', 'click3', 'hold'].map(press)),
-      h('div', { class: 'group' }, bind(select({ label: t('light'), options: ['lightStock', 'lightOff', 'lightPreset', 'lightClip'].map((k, i) => [i, t(k)]), input: run(v => setGlobal('light', v)) }), () => state.global.light),
-        h('div', { class: 'control pick' }, h('span', { class: 'label' }, t('lightColour')), lamps),
-        bind(select({ label: t('bassLevel'), options: [[2, t('full')], [1, t('half')], [0, t('off')]], input: run(v => setGlobal('bassLevel', v)) }), () => state.global.bassLevel)),
-    ]
-  },
-  presets() {
-    const title = h('input', { type: 'text', id: 'name', maxLength: 24, spellcheck: false, autocomplete: 'off',
-      oninput: () => { const cut = decodeName(encodeName(title.value)); if (cut !== title.value) title.value = cut; change({ name: cut }) } })
-    bindings.push(() => { if (title !== document.activeElement) title.value = state.preset.name })
-    return [
-      h('div', { class: 'group' }, h('div', { class: 'control pick' }, h('label', { for: 'name' }, t('presetName')), title)),
-      h('div', { class: 'row' }, button(t('share'), run(async () => { await navigator.clipboard.writeText(`${location.origin}${location.pathname}#p=${toLink(state.preset)}`); toast(t('shared')) }))),
-      h('h3', {}, t('start')), startList(),
-    ]
+    return [bind(select({ label: t('lightMode'), options: ['lightStock', 'lightOff', 'lightPreset', 'lightClip'].map((k, i) => [i, t(k)]), input: run(v => setGlobal('light', v)) }), () => state.global.light),
+      h('div', { class: 'control pick' }, h('span', { class: 'label' }, t('lightColour')), lamps)]
   },
   hardware() {
     const s = state
     if (!s.stock) return []
-    const pickStock = (name, label, options, hint, warn) => bind(select({ label: t(label), hint: hint && t(hint), options, input: run(async v => {
+    const pickStock = (name, label, options, hint, warn) => bind(select({ label: t(label), hint: t(hint), options, input: run(async v => {
       if (!warn || !warn(v) || await ask(t('gainWarn'), t('apply'))) await s.dac.setStock(name, v)
       s.stock = await s.dac.stockSettings()
       refresh()
     }) }), () => s.stock[name])
     return [
+      pickStock('gain', 'outputGain', [[1, t('gainHigh')], [0, t('gainLow')]], 'gainHint', v => v === 1),
+      pickStock('amp', 'amp', [[1, t('ampH')], [0, t('ampAb')]], 'ampHint'), pickStock('filter', 'filter', [1, 2, 3, 4, 5].map(i => [i, t(`filter${i}`)]), 'filterHint'),
+      bind(slider({ label: t('mic'), limits: [-24, 24, 1, 0], format: inDb, input: run(v => { s.stock.mic = v; clearTimeout(s.micTimer); s.micTimer = setTimeout(run(() => s.dac.setStock('mic', v)), 400) }) }), () => clamp(s.stock.mic, -24, 24)),
+      bind(check({ label: t('lamp'), input: run(v => s.dac.setStock('lamp', v ? 1 : 0).then(() => { s.stock.lamp = v ? 1 : 0 })) }), () => !!s.stock.lamp),
       h('p', { class: 'hint' }, t('hardwareHint')),
-      h('div', { class: 'group' }, pickStock('gain', 'outputGain', [[1, t('gainHigh')], [0, t('gainLow')]], 'gainHint', v => v === 1),
-        pickStock('amp', 'amp', [[1, t('ampH')], [0, t('ampAb')]], 'ampHint'), pickStock('filter', 'filter', [1, 2, 3, 4, 5].map(i => [i, t(`filter${i}`)]), 'filterHint')),
-      more('fine', bind(slider({ label: t('mic'), limits: [-24, 24, 1, 0], format: inDb, input: run(v => { s.stock.mic = v; clearTimeout(s.micTimer); s.micTimer = setTimeout(run(() => s.dac.setStock('mic', v)), 400) }) }), () => clamp(s.stock.mic, -24, 24)),
-        bind(check({ label: t('lamp'), input: run(v => s.dac.setStock('lamp', v ? 1 : 0).then(() => { s.stock.lamp = v ? 1 : 0 })) }), () => !!s.stock.lamp)),
     ]
   },
   listen() {
@@ -595,90 +677,82 @@ const PANELS = {
     return [h('p', { class: 'say' }, t('listenRound', test.round + 1, N)), h('div', { class: 'row sides' }, side('A', 'listenA'), side('B', 'listenB')),
       h('p', {}, t('listenChoose')), h('div', { class: 'row' }, button(t('chooseA'), prefer('A'), { class: 'main' }), button(t('chooseB'), prefer('B'), { class: 'main' }), button(t('listenStop'), run(() => stop(null))))]
   },
-  firmware() {
-    const s = state, busy = !!s.busy
-    const work = (name, job) => run(async () => {
-      Object.assign(s, { busy: name, progress: 0, message: '' })
-      build()
-      try { await job() } finally { s.busy = ''; build() }
-    })
-    const kind = s.flash?.kind, shelf = s.demo ? (s.demo.shelf ??= {}) : localStorage
-    // The jobs take the page's own hash in the demo, because its flash holds no stock code.
-    const write = (last, job) => work('writing', async () => {
-      const rom = s.rom, hash = s.demo ? await demoHash() : undefined
-      s.finished = null
-      try {
-        const bytes = await job(s.flash.bytes, hash)
-        s.flash = { bytes, kind: await inspect(bytes, hash) }
-        s.broken = false // every byte was read back
-      } catch (e) {
-        if (!rom.wrote) throw e
-        // What the flash holds now is unknown until somebody reads it.
-        s.flash = null
-        s.broken = true
-        if (e.code === 'gone') throw new DacError('cut', e.message)
-        throw new DacError('halfway', e.message)
-      }
-      s.message = ''
-      s.finished = last
-    })
-    const kept = kind === 'unknown' && keptBackup(shelf), locked = busy || !s.agreed
-    const restart = main => button(t('reboot'), run(async () => { s.busy = 'leaving'; await s.rom.reboot(); s.busy = '' }), { disabled: busy || s.broken, class: main ? 'main' : '' })
-    const now = !s.rom ? 0 : !s.flash ? 1 : !s.finished ? 2 : 3
-    const body = [
-      () => [h('p', { class: 'hint' }, t('step1Text')), h('div', { class: 'row' }, s.dac
-        ? button(t('enterUpdate'), run(async () => { s.busy = 'leaving'; s.updating = true; build(); await s.dac.enterUpdate() }), { class: 'main', disabled: busy })
-        : button(t('connectRom'), run(connect), { class: 'main' }))],
-      () => [h('p', { class: 'hint' }, t('step2Text')), h('div', { class: 'row' }, button(t('makeBackup'), work('reading', async () => {
-        const bytes = await backup(s.rom, progress), found = await inspect(bytes, s.demo ? await demoHash(bytes) : undefined)
-        s.flash = { bytes, kind: found }
-        if (found !== 'unknown') s.broken = false
-        if (found === 'stock') keepBackup(bytes, shelf)
-        const name = `black-pearl-${found}-${new Date().toISOString().slice(0, 10)}.bin`
-        if (!s.demo) download(name, bytes)
-        toast(t('backupReady', name))
-      }), { disabled: busy, class: 'main' }), restart())],
-      () => [h('p', {}, t(`flash${kind[0].toUpperCase()}${kind.slice(1)}`)), kind !== 'unknown' && h('p', { class: 'hint' }, t('step3Text')), h('p', { class: 'hint' }, t('risk')),
-        bind(check({ label: t('riskAgree'), enabled: !busy, input: v => { s.agreed = v; build() } }), () => s.agreed),
-        h('div', { class: 'row' },
-          kind !== 'unknown' && button(t(kind === 'fathom' ? 'update' : 'install'), write('installDone', async (bytes, hash) => install(s.rom, bytes, s.demo ? demoImage() : await file('firmware/fathom-flash.bin'), progress, hash)), { disabled: locked, class: 'main' }),
-          ['fathom', 'interrupted'].includes(kind) && button(t('remove'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, null, progress, hash)), { disabled: locked }),
-          kept && sameUnit(s.flash.bytes, kept) && button(t('restoreKept'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, kept, progress, hash)), { disabled: locked, class: 'main' }),
-          button(t('restoreFile'), run(async () => {
-            const chosen = await openFile('.bin'), saved = new Uint8Array(await chosen.arrayBuffer())
-            if (await inspect(saved, s.demo ? await demoHash() : undefined) !== 'stock') { s.message = t('backupBad'); return build() }
-            await write('removeDone', (bytes, hash) => restore(s.rom, bytes, saved, progress, hash))()
-          }), { disabled: locked }), restart())],
-      () => [h('p', { class: 'say' }, t(s.finished)), h('div', { class: 'row' }, restart(true))],
-    ][now]
-    return [
-      now ? null : h('p', {}, t('fwIntro')),
-      s.broken && !s.flash && !s.message && !busy ? h('p', { class: 'error', role: 'alert' }, t('e_halfway')) : null,
-      live() && !s.dac.installed ? h('div', { class: 'offer' }, h('p', {}, t('fwTrialText')), button(t('stopTrial'), run(async () => { forgetStore(); await s.dac.stop(); build() }))) : null,
-      h('ol', { class: 'steps' }, ['step1', 'step2', 'step3', 'step4'].map((title, i) => h('li', { class: i < now ? 'done' : i === now ? 'now' : '', 'aria-current': i === now ? 'step' : null }, h('h3', {}, t(title)), i === now && body()))),
-      busy && s.busy !== 'starting' ? h('div', { class: 'work' }, h('p', { role: 'status' }, t(s.busy === 'writing' ? 'writing' : s.busy === 'reading' ? 'reading' : 'working')), h('progress', { max: 1, value: s.progress })) : null,
-      h('details', {}, h('summary', {}, t('trouble')), h('p', { class: 'hint' }, t('bypassTip'))),
-    ]
-  },
-}
-function startList() {
-  return h('div', { class: 'starts' }, ORDER.map(key => {
-    const b = button('', () => { change(starting(key), `start${key}`); build() })
-    b.append(h('b', {}, t(key)), h('span', {}, t(`${key}Text`)))
-    return b
-  }))
 }
 function settingsView() {
-  const s = state, open = live() ? Object.keys(PANELS) : s.dac ? ['firmware', 'hardware'] : ['firmware']
-  const tab = open.includes(s.tab) ? s.tab : open[0], locked = ['reading', 'writing'].includes(s.busy)
-  return [
-    h('nav', { id: 'nav', 'aria-label': t('settings') }, open.map(key => button(t(key), () => { s.tab = key; remember({ tab: key }); build() }, { id: `tab-${key}`, 'aria-current': key === tab ? 'page' : null }))),
-    h('section', { id: 'panel' }, h('h2', {}, t(tab)), PANELS[tab]()),
-    h('footer', {}, live() && h('span', { id: 'status' }, status), h('a', { href: REPO }, t('repo')),
-      s.link && button(t('disconnect'), run(async () => { const d = s.link; forgetStore(); drop(); s.demo = null; s.view = 'sound'; await d.close(); build() }), { disabled: locked })),
-  ]
+  return [h('div', { class: 'sections' }, Object.keys(SECTIONS).map(key => h('section', { id: `part-${key}` }, h('h2', {}, t(key)), SECTIONS[key]()))), footer()]
+}
+function footer() {
+  const s = state
+  return h('footer', {}, live() && h('span', { id: 'status' }, status), h('a', { href: REPO }, t('repo')),
+    s.link && button(t('disconnect'), run(async () => { const d = s.link; forgetStore(); drop(); s.demo = null; s.view = 'start'; await d.close(); build() }), { disabled: ['reading', 'writing'].includes(s.busy) }))
 }
 
+// ---- firmware ------------------------------------------------------------------------------
+function firmwareView() {
+  const s = state, busy = !!s.busy
+  const work = (name, job) => run(async () => {
+    Object.assign(s, { busy: name, progress: 0, message: '' })
+    build()
+    try { await job() } finally { s.busy = ''; build() }
+  })
+  const kind = s.flash?.kind, shelf = s.demo ? (s.demo.shelf ??= {}) : localStorage
+  // The jobs take the page's own hash in the demo, because its flash holds no stock code.
+  const write = (last, job) => work('writing', async () => {
+    const rom = s.rom, hash = s.demo ? await demoHash() : undefined
+    s.finished = null
+    try {
+      const bytes = await job(s.flash.bytes, hash)
+      s.flash = { bytes, kind: await inspect(bytes, hash) }
+      s.broken = false // every byte was read back
+    } catch (e) {
+      if (!rom.wrote) throw e
+      // What the flash holds now is unknown until somebody reads it.
+      s.flash = null
+      s.broken = true
+      if (e.code === 'gone') throw new DacError('cut', e.message)
+      throw new DacError('halfway', e.message)
+    }
+    s.message = ''
+    s.finished = last
+  })
+  const kept = kind === 'unknown' && keptBackup(shelf), locked = busy || !s.agreed
+  const restart = main => button(t('reboot'), run(async () => { s.busy = 'leaving'; await s.rom.reboot(); s.busy = '' }), { disabled: busy || s.broken, class: main ? 'main' : '' })
+  const now = !s.rom ? 0 : !s.flash ? 1 : !s.finished ? 2 : 3
+  const body = [
+    () => [h('p', { class: 'hint' }, t('step1Text')), h('div', { class: 'row' }, s.dac
+      ? button(t('enterUpdate'), run(async () => { s.busy = 'leaving'; s.updating = true; build(); await s.dac.enterUpdate() }), { class: 'main', disabled: busy })
+      : button(t('connectRom'), run(connect), { class: 'main' }))],
+    () => [h('p', { class: 'hint' }, t('step2Text')), h('div', { class: 'row' }, button(t('makeBackup'), work('reading', async () => {
+      const bytes = await backup(s.rom, progress), found = await inspect(bytes, s.demo ? await demoHash(bytes) : undefined)
+      s.flash = { bytes, kind: found }
+      if (found !== 'unknown') s.broken = false
+      if (found === 'stock') keepBackup(bytes, shelf)
+      const name = `black-pearl-${found}-${new Date().toISOString().slice(0, 10)}.bin`
+      if (!s.demo) download(name, bytes)
+      toast(t('backupReady', name))
+    }), { disabled: busy, class: 'main' }), restart())],
+    () => [h('p', {}, t(`flash${kind[0].toUpperCase()}${kind.slice(1)}`)), kind !== 'unknown' && h('p', { class: 'hint' }, t('step3Text')), h('p', { class: 'hint' }, t('risk')),
+      bind(check({ label: t('riskAgree'), enabled: !busy, input: v => { s.agreed = v; build() } }), () => s.agreed),
+      h('div', { class: 'row' },
+        kind !== 'unknown' && button(t(kind === 'fathom' ? 'update' : 'install'), write('installDone', async (bytes, hash) => install(s.rom, bytes, s.demo ? demoImage() : await file('firmware/fathom-flash.bin'), progress, hash)), { disabled: locked, class: 'main' }),
+        ['fathom', 'interrupted'].includes(kind) && button(t('remove'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, null, progress, hash)), { disabled: locked }),
+        kept && sameUnit(s.flash.bytes, kept) && button(t('restoreKept'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, kept, progress, hash)), { disabled: locked, class: 'main' }),
+        button(t('restoreFile'), run(async () => {
+          const chosen = await openFile('.bin'), saved = new Uint8Array(await chosen.arrayBuffer())
+          if (await inspect(saved, s.demo ? await demoHash() : undefined) !== 'stock') { s.message = t('backupBad'); return build() }
+          await write('removeDone', (bytes, hash) => restore(s.rom, bytes, saved, progress, hash))()
+        }), { disabled: locked }), restart())],
+    () => [h('p', { class: 'say' }, t(s.finished)), h('div', { class: 'row' }, restart(true))],
+  ][now]
+  return [h('section', { class: 'steady' }, [
+    h('h2', {}, t('firmware')), now ? null : h('p', {}, t('fwIntro')),
+    s.broken && !s.flash && !s.message && !busy ? h('p', { class: 'error', role: 'alert' }, t('e_halfway')) : null,
+    live() && !s.dac.installed ? h('div', { class: 'offer' }, h('p', {}, t('fwTrialText')), button(t('stopTrial'), run(async () => { forgetStore(); await s.dac.stop(); build() }))) : null,
+    h('ol', { class: 'steps' }, ['step1', 'step2', 'step3', 'step4'].map((title, i) => h('li', { class: i < now ? 'done' : i === now ? 'now' : '', 'aria-current': i === now ? 'step' : null }, h('h3', {}, t(title)), i === now && body()))),
+    busy && s.busy !== 'starting' ? h('div', { class: 'work' }, h('p', { role: 'status' }, t(s.busy === 'writing' ? 'writing' : s.busy === 'reading' ? 'reading' : 'working')), h('progress', { max: 1, value: s.progress })) : null,
+    h('h3', {}, t('trouble')), h('p', { class: 'hint' }, t('bypassTip')),
+  ]), footer()]
+}
 let demoSum
 async function demoHash(bytes) {
   const { sha256 } = await import('./rom.js')
@@ -718,10 +792,10 @@ function build() {
   $('notice').textContent = s.message
   $('notice').hidden = !s.message
   $('view').className = s.view
-  $('view').replaceChildren(...(s.view === 'eq' ? eqView() : s.view === 'settings' ? settingsView() : soundView()).filter(Boolean))
+  $('view').replaceChildren(...{ start: startView, eq: eqView, settings: settingsView, firmware: firmwareView }[s.view]().filter(Boolean))
   buildActions()
-  $('scene').hidden = s.view !== 'sound'
-  pearl.show(s.view === 'sound')
+  $('scene').hidden = s.view !== 'start'
+  pearl.show(s.view === 'start')
   if (focus) $(focus)?.focus({ preventScroll: true })
   refresh()
 }

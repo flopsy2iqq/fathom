@@ -1,31 +1,32 @@
 # Fathom
 
-Open firmware and a tuning page for the TRN Black Pearl USB DAC. It gives the DAC deep bass that does not distort, and it runs from memory first, so you can try it without changing the device.
+Open firmware and a tuning page for the TRN Black Pearl USB DAC. It turns the DAC into a proper ten-band equalizer that fits itself to your headphones and does not distort on bass. It runs from memory first, so you can try it without changing the device.
 
 **[Open the page](https://flopsy2iqq.github.io/fathom/)** in Chrome, Edge or Opera on a computer. The demo works in any browser.
 
 [Русская версия](README.ru.md)
 
-![The page: a black pearl on dark water, one number and one slider for the bass, a row of presets](docs/sound.jpg)
+![The equalizer: ten black pearls on a silver curve, with the numbers of all bands below](docs/equalizer.jpg)
 
 ## Why
 
 The stock equalizer adds bass on top of a signal that is often already at full scale, and then cuts off what does not fit. In a model of the stock signal path, a 10 dB bass shelf raised a full-scale 50 Hz tone by only 1.7 dB and added 22% distortion. The usual remedy is to turn everything down, which makes the DAC quiet.
 
-Fathom replaces that part of the firmware. Its bass boost watches the level: quiet and medium music gets all of it, and loud bass gets as much as fits. A look-ahead limiter keeps every sample below the ceiling.
+Fathom replaces that part of the firmware. Its low shelf watches the level: quiet and medium music gets all of it, and very loud bass gets as much as fits. Lower the overall level, and loud bass gets all of it too. A look-ahead limiter keeps every sample below the ceiling.
 
 | Measured inside the DAC, digitally | Result |
 | --- | --- |
 | Response of a five-band equalizer against theory, 48 and 192 kHz | within 0.001 dB |
-| 47 Hz at 0 dBFS with a 5.5 dB shelf and +12 dB bass | peak −0.30 dBFS, 1.5% distortion |
+| 47 Hz at 0 dBFS with two low shelves, 5.5 dB and 12 dB | peak −0.30 dBFS, 1.5% distortion |
 | Processor load with everything on, 48 / 96 / 192 / 384 kHz | 13 / 23 / 45 / 53% |
 
 Firmware cannot change the earphones. A driver that rolls off at 30 Hz still rolls off there, and Fathom does not claim to copy the sound of another DAC. The page has a blind test at equal loudness, so you can find out whether you prefer the result.
 
 ## What it does
 
-- Bass boost up to 15 dB with adjustable reach, plus overtones that make deep notes audible on small drivers
-- Ten-band equalizer with import from Squiglink, AutoEQ, Peace and Equalizer APO
+- Ten-band equalizer: pull a pearl on the curve or type the numbers. Bells, shelves, cuts and notches, ±15 dB
+- Fitting to your headphones: pick them from the measurements on Squiglink, pick a target (Harman, oratory1990, AutoEq, JM-1) and get all ten bands. Your own measurement or target file works too
+- Import and export for Squiglink, AutoEQ, Peace and Equalizer APO
 - Crossfeed, stereo width, balance, mono, channel swap
 - Loudness compensation that follows the volume
 - Eight presets in the DAC, switchable with its Play button
@@ -35,7 +36,9 @@ Firmware cannot change the earphones. A driver that rolls off at 30 Hz still rol
 - The stock settings too: digital filter, output voltage, amplifier class, microphone level
 - English and Russian, works offline
 
-![The equalizer: one curve with points to drag](docs/equalizer.jpg)
+![Fitting: the bare headphone, the target and the result](docs/fit.jpg)
+
+The list of headphones is part of the page. A measurement is read from the Squiglink site of its author when you pick it. Nothing about your DAC or presets is sent.
 
 ## Supported device
 
@@ -53,7 +56,7 @@ Fathom now runs from the DAC's memory. Unplug the DAC and the stock firmware is 
 
 ## Install it
 
-An installed Fathom starts by itself on any computer or phone. Open **Settings**, then **Firmware**, and follow the steps: restart for updating, save a backup, install, restart.
+An installed Fathom starts by itself on any computer or phone. Open **Firmware** on the page and follow the steps: restart for updating, save a backup, install, restart.
 
 > [!WARNING]
 > Installing changes permanent memory. If the cable comes out during the few seconds of writing, the DAC stops working until you restore it. In the worst case it may not start again. This is not a TRN product.
@@ -70,7 +73,7 @@ What the installer does to keep that risk small:
 | --- | --- |
 | You only tried it | Unplug the DAC |
 | Installed, and you want stock once | Hold **Play** while you plug in the DAC |
-| Installed, and you want stock for good | **Settings**, **Firmware**, restart for updating, save a backup, then **Remove Fathom**. The stock code returns byte for byte |
+| Installed, and you want stock for good | **Firmware**, restart for updating, save a backup, then **Remove Fathom**. The stock code returns byte for byte |
 | You also want your old stock settings | **Restore from a backup** with the file you saved |
 | The DAC shows up as `USB20` by itself | Its code is damaged and it has entered recovery mode. Connect it on the page, read the flash in step 2 and restore your backup |
 
@@ -91,4 +94,4 @@ Run the tests with `pip install numpy unicorn`, then `python tests/run.py` for t
 
 ## Licence
 
-[MIT](LICENSE). The Sofia Sans font comes under the [SIL Open Font License](web/fonts/OFL.txt). TRN and Black Pearl are names of their owners, who have no part in this project.
+[MIT](LICENSE). The Sofia Sans font comes under the [SIL Open Font License](web/fonts/OFL.txt). The target curves come from [AutoEq](https://github.com/jaakkopasanen/AutoEq) (MIT). The measurements belong to their authors on [Squiglink](https://squig.link). TRN and Black Pearl are names of their owners, who have no part in this project.

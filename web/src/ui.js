@@ -1,4 +1,6 @@
 // Small DOM helpers and the controls every panel is made of.
+import { clamp } from './dsp.js'
+
 export function h(tag, props = {}, ...children) {
   const node = document.createElement(tag)
   for (const [k, v] of Object.entries(props)) {
@@ -21,8 +23,10 @@ export function slider({ label, hint, limits: [min, max, step, normal], format, 
     ondblclick: () => { show(normal); input(normal) } })
   function show(value) {
     if (+range.value !== value) range.value = value
-    range.style.setProperty('--at', `${100 * (value - min) / (max - min)}%`)
-    if (min < 0 && max > 0) range.style.setProperty('--from', `${100 * -min / (max - min)}%`)
+    // The bright part of the line runs from zero, which may lie in the middle.
+    const at = x => 100 * (clamp(x, min, max) - min) / (max - min)
+    range.style.setProperty('--from', `${at(Math.min(0, value))}%`)
+    range.style.setProperty('--to', `${at(Math.max(0, value))}%`)
     output.textContent = format(value)
     range.setAttribute('aria-valuetext', output.textContent)
   }

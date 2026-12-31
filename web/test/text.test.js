@@ -11,12 +11,14 @@ test('both languages have the same keys and placeholders', () => {
   const slots = s => [...s.matchAll(/\{\w\}/g)].map(m => m[0]).sort().join()
   for (const key of Object.keys(TEXT.en)) assert.equal(slots(TEXT.ru[key]), slots(TEXT.en[key]), key)
 })
-// The page also asks for texts by section name and filter type.
-const panels = [...source.slice(source.indexOf('const PANELS'), source.indexOf('function startList')).matchAll(/^  (\w+)(?:\(\) \{|: \(\) => \[)/gm)].map(m => m[1])
+// The page also asks for texts by section, view, first preset and filter type.
+const names = (from, to, line) => [...source.slice(source.indexOf(from), source.indexOf(to)).matchAll(line)].map(m => m[1])
+const sections = names('const SECTIONS', 'function settingsView', /^  (\w+)(?:\(\) \{|: \(\) => \[)/gm)
+const spoken = [...sections, ...names('const STARTS', 'const starting', /^  (\w+): \{/gm), 'start', 'eq', 'settings', 'firmware', ...TYPES]
 
 test('every text the page asks for exists', () => {
-  assert.equal(panels.length, 8)
-  for (const key of [...panels, ...TYPES]) assert.ok(key in TEXT.en, key)
+  assert.equal(sections.length, 6)
+  for (const key of spoken) assert.ok(key in TEXT.en, key)
   for (const [, key] of source.matchAll(/\bt\('(\w+)'/g)) assert.ok(key in TEXT.en, key)
 })
 test('every error code has a text', () => {
@@ -24,6 +26,6 @@ test('every error code has a text', () => {
   for (const [, code] of all.matchAll(/new DacError\('(\w+)'/g)) assert.ok(`e_${code}` in TEXT.en, code)
 })
 test('no text is left unused', () => {
-  const dynamic = /^(e_|filter\d|flash|light|step|click|saved)|Text$/
-  for (const key of Object.keys(TEXT.en)) assert.ok(dynamic.test(key) || [...panels, ...TYPES].includes(key) || new RegExp(`['"\`]${key}['"\`]|\\b${key}:`).test(source), key)
+  const dynamic = /^(e_|filter\d|flash|light|step\d|click|saved)/
+  for (const key of Object.keys(TEXT.en)) assert.ok(dynamic.test(key) || spoken.includes(key) || new RegExp(`['"\`]${key}['"\`]|\\b${key}:`).test(source), key)
 })
