@@ -38,15 +38,23 @@ static void write_sector(u32 offset, const void *from, u32 bytes)
     ((void (*)(u32))0x8236e)(0);
     REG(0x20090000) &= ~(1u << 24);
 }
-/* Sequence number of an intact copy, or 0. Reads go through the stock reader, because the data
-   cache keeps old contents of the mapped flash after a write. */
+/* The stock reader sends commands to the chip, and until it returns nothing can run from flash.
+   The interrupt table and handlers are there. During the start USB calls handlers that the cache
+   does not hold yet, and that can hang the DAC. So the start reads the mapped flash. Later the stock
+   reader is needed, because the data cache keeps old contents of the mapped flash after a write. */
+static void read_store(u32 at, u32 bytes, u32 *to)
+{
+    if (shared->magic == FATHOM_MAGIC) read_flash(at, bytes, to);
+    else copy(to, (const volatile u32 *)(FLASH_MAP + at), bytes);
+}
+/* Sequence number of an intact copy, or 0. */
 static u32 intact(u32 at)
 {
     u32 head[HEAD / 4], part[PART / 4], h = DIGEST_START; /* magic, sequence, size, check */
-    read_flash(at, HEAD, head);
+    read_store(at, HEAD, head);
     if (head[0] != FATHOM_MAGIC || head[2] != sizeof(Store)) return 0;
     for (u32 i = HEAD; i < sizeof(Store); i += PART) {
-        read_flash(at + i, PART, part);
+        read_store(at + i, PART, part);
         if (i == HEAD && part[0] >= PRESETS) return 0; /* global.active */
         h = digest(h, part, PART);
     }
@@ -235,7 +243,7 @@ static void begin(void)
     s.last = cycles();
     engine_reset();
     u32 sequence, from = installed ? newest(&sequence) : 0;
-    if (from) read_flash(from, sizeof(Store), store);
+    if (from) read_store(from, sizeof(Store), (u32 *)store);
     else defaults();
     load_preset(store->global.active);
     s.bass_level = 99;

@@ -1,1 +1,1 @@
-#define FATHOM_VERSION 0x000100 /* 0.1.0 */
+#define FATHOM_VERSION 0x000101 /* 0.1.1 */

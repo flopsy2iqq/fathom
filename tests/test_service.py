@@ -28,7 +28,7 @@ class Player(Dac):
         self.write(EQ_ENTRY, EQ_ORIGINAL)
         self.write(POLL_ENTRY, POLL_ORIGINAL)
         self.write(RATE, 48000)
-        self.reports, self.erases, self.fail_after = [], [], None
+        self.reports, self.erases, self.reads, self.fail_after = [], [], [], None
         for at in (0x8213C, 0x82200, 0x4720, 0x7C7C):
             self.m.hook_add(UC_HOOK_CODE, self._stub, None, at, at)
         self.write(SHARED + 12, MAGIC if installed else 0)
@@ -45,6 +45,7 @@ class Player(Dac):
             self.erases.append(a[0])
             self.chip[a[0]:a[0] + 4096] = b"\xff" * 4096
         elif at == 0x4720:
+            self.reads.append(a[:2])
             m.mem_write(a[2], bytes(self.chip[a[0]:a[0] + a[1]]))
         else:
             data = bytes(m.mem_read(a[1], a[2]))[:self.fail_after]

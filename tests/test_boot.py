@@ -1,8 +1,8 @@
 """Power-up from flash: the changed main-loop bytes, the loader, the overlay and every fallback."""
 import struct
 
-from harness import ROOT, SHARED, STOP, Dac
-from layout import AT, EQ_ENTRY, EQ_ORIGINAL, MAGIC, POLL_ENTRY, POLL_ORIGINAL, jump
+from harness import ROOT, SHARED, STOP, STORE, Dac, params
+from layout import AT, EQ_ENTRY, EQ_ORIGINAL, MAGIC, POLL_ENTRY, POLL_ORIGINAL, PRESET_SIZE, jump
 from test_service import RATE, RET, Player
 from unicorn import riscv_const as rv
 
@@ -16,9 +16,9 @@ IMAGE = (ROOT / "firmware/fathom-flash.bin").read_bytes()
 class Cold(Player):
     """RAM as the stock start-up code leaves it, with the overlay present in flash only."""
 
-    def __init__(self, image=IMAGE, pressed=False):
+    def __init__(self, image=IMAGE, pressed=False, flash=None):
         self.image, self.pressed = image, pressed
-        super().__init__()
+        super().__init__(flash=flash)
 
     def run(self, ms=1, step=1):
         if self.now:
@@ -87,6 +87,31 @@ def test_cold_start_runs_the_overlay():
     p.call(POLL_ENTRY)
     assert p.get("magic") == MAGIC and p.get("installed") == 1
     assert p.read(EQ_ENTRY) == jump(EQ_ENTRY, p.sym["engine_block"])
+
+
+def test_start_reads_presets_without_flash_commands():
+    """While the chip answers commands, code in flash cannot run. The USB interrupt handlers are
+    there, and a DAC that read its saved presets this way vanished from USB at its next start."""
+    first = Cold()
+    first.run()
+    first.put_preset(2, "Kept", params([("low", 100, 0.7, 6)]))
+    first.command(3, 2)
+    for _ in range(3):  # both copies get used
+        first.command(1)
+        assert first.get("save_status") == 1
+    p = Cold(flash=first.flash())
+    p.run()
+    assert p.reads == [], p.reads
+    assert bytes(p.m.mem_read(STORE + 80 + 2 * PRESET_SIZE, 4)) == b"Kept" and p.read(STORE + 16) == 2
+    # The next save goes to the older copy and survives another start.
+    before = p.flash()
+    p.put_preset(3, "More", params([]))
+    p.command(1)
+    after = p.flash()
+    assert p.get("save_status") == 1 and sum(before[a:a + 4096] != after[a:a + 4096] for a in (0x24000, 0x25000)) == 1
+    p = Cold(flash=after)
+    p.run()
+    assert bytes(p.m.mem_read(STORE + 80 + 3 * PRESET_SIZE, 4)) == b"More"
 
 
 def test_held_button_starts_stock():

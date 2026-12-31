@@ -1,5 +1,6 @@
 """HID over stdin and stdout, so that web/test/real.js can drive a real DAC with the page's own code.
-Lines are hex reports that start with the report ID. "app" or "rom" selects the device."""
+Lines are hex reports that start with the report ID. "app" or "rom" selects the device.
+The boot ROM is opened alone: a second program that talks to it would mix up the replies."""
 import sys
 import threading
 
@@ -7,7 +8,7 @@ from bootrom import APP, ROM
 from hidwin import Device
 
 try:
-    dev = Device(*{"app": APP, "rom": ROM}[sys.argv[1]])
+    dev = Device(*{"app": APP, "rom": ROM}[sys.argv[1]], alone=sys.argv[1] == "rom")
 except OSError:
     sys.exit(2)
 print("open", flush=True)

@@ -22,6 +22,7 @@
 #define core_frequency ((u32 (*)(void))0x41d8)
 #define send_report ((void (*)(u32, u32))0x7c7c)
 #define read_flash ((u32 (*)(u32 offset, u32 bytes, void *to))0x4720)
+#define FLASH_MAP 0x48000000u       /* the same flash as plain memory, through the cache */
 #define EQ_MEMORY 0x11c894u         /* ten bands of ten words */
 
 #define LED_RED REG(0x20110084)

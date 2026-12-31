@@ -74,13 +74,14 @@ def paths():
 class Device:
     """One HID top-level collection opened for overlapped reads and writes."""
 
-    def __init__(self, vid, pid):
+    def __init__(self, vid, pid, alone=False):
+        """alone: fail when another program has the device open, and keep others out."""
         self.handle = None
         want = f"vid_{vid:04x}&pid_{pid:04x}"
         for path in paths():
             if want not in path.lower():
                 continue
-            handle = k32.CreateFileW(path, 0xC0000000, 3, None, 3, 0x40000000, None)
+            handle = k32.CreateFileW(path, 0xC0000000, 0 if alone else 3, None, 3, 0x40000000, None)
             if handle in (None, INVALID):
                 continue
             pre, caps = C.c_void_p(), CAPS()

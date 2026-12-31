@@ -170,7 +170,18 @@ async function connect() {
   const device = devices.find(d => d.vendorId === ROM.vendorId || hasReport(d))
   if (device) await attach(device)
 }
+// Two tabs that write to one DAC spoil each other's work. The first tab keeps the DAC through its
+// restarts, until it closes or disconnects.
+let release = null
+const claim = () => new Promise((done, failed) => {
+  if (state.demo || release || !navigator.locks) return done(true)
+  navigator.locks.request('fathom-dac', { ifAvailable: true }, lock => {
+    done(!!lock)
+    return lock && new Promise(end => { release = () => { release = null; end() } })
+  }).catch(failed)
+})
 async function attach(device) {
+  if (!await claim()) throw new DacError('tab')
   if (!device.opened) await device.open().catch(() => { throw new DacError('open') })
   state.message = ''
   state.link = device
@@ -267,7 +278,7 @@ async function file(path) {
 }
 function demoBlob() {
   const blob = new Uint8Array(8400), d = new DataView(blob.buffer)
-  ;[0x4d485446, 0x000100, 0x93a0].forEach((x, i) => d.setUint32(4 * i, x, true))
+  ;[0x4d485446, 0x000101, 0x93a0].forEach((x, i) => d.setUint32(4 * i, x, true))
   return blob
 }
 async function startDemo() {
@@ -735,7 +746,7 @@ function settingsView() {
 function footer() {
   const s = state
   return h('footer', {}, live() && h('span', { id: 'status' }, status), h('a', { href: REPO }, t('repo')),
-    s.link && button(t('disconnect'), run(async () => { const d = s.link; forgetStore(); drop(); s.demo = null; s.view = 'start'; scrollTo(0, 0); glide(); await d.close() }), { disabled: ['reading', 'writing'].includes(s.busy) }))
+    s.link && button(t('disconnect'), run(async () => { const d = s.link; forgetStore(); drop(); release?.(); s.demo = null; s.view = 'start'; scrollTo(0, 0); glide(); await d.close() }), { disabled: ['reading', 'writing'].includes(s.busy) }))
 }
 
 // ---- firmware ------------------------------------------------------------------------------
