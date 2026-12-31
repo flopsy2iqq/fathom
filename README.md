@@ -6,7 +6,7 @@ Open firmware and a tuning page for the TRN Black Pearl USB DAC. It gives the DA
 
 [Русская версия](README.ru.md)
 
-![The page in day colours](docs/day.jpg)
+![The page: a black pearl on dark water, one number and one slider for the bass, a row of presets](docs/sound.jpg)
 
 ## Why
 
@@ -33,7 +33,9 @@ Firmware cannot change the earphones. A driver that rolls off at 30 Hz still rol
 - A volume limit that neither the buttons nor the computer can exceed
 - Light colour for each preset, and red while the limiter works
 - The stock settings too: digital filter, output voltage, amplifier class, microphone level
-- English and Russian, day and night colours, works offline
+- English and Russian, works offline
+
+![The equalizer: one curve with points to drag](docs/equalizer.jpg)
 
 ## Supported device
 
@@ -51,7 +53,7 @@ Fathom now runs from the DAC's memory. Unplug the DAC and the stock firmware is 
 
 ## Install it
 
-An installed Fathom starts by itself on any computer or phone. Open **Firmware** on the page and follow the steps: restart for updating, save a backup, install, restart.
+An installed Fathom starts by itself on any computer or phone. Open **Settings**, then **Firmware**, and follow the steps: restart for updating, save a backup, install, restart.
 
 > [!WARNING]
 > Installing changes permanent memory. If the cable comes out during the few seconds of writing, the DAC stops working until you restore it. In the worst case it may not start again. This is not a TRN product.
@@ -68,7 +70,7 @@ What the installer does to keep that risk small:
 | --- | --- |
 | You only tried it | Unplug the DAC |
 | Installed, and you want stock once | Hold **Play** while you plug in the DAC |
-| Installed, and you want stock for good | **Firmware** on the page, then **Remove Fathom**. The stock code returns byte for byte |
+| Installed, and you want stock for good | **Settings**, **Firmware**, restart for updating, save a backup, then **Remove Fathom**. The stock code returns byte for byte |
 | You also want your old stock settings | **Restore from a backup** with the file you saved |
 | The DAC shows up as `USB20` by itself | Its code is damaged and it has entered recovery mode. Connect it on the page, read the flash in step 2 and restore your backup |
 
@@ -89,4 +91,4 @@ Run the tests with `pip install numpy unicorn`, then `python tests/run.py` for t
 
 ## Licence
 
-[MIT](LICENSE). TRN and Black Pearl are names of their owners, who have no part in this project.
+[MIT](LICENSE). The Sofia Sans font comes under the [SIL Open Font License](web/fonts/OFL.txt). TRN and Black Pearl are names of their owners, who have no part in this project.

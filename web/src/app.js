@@ -2,6 +2,7 @@ import { Chart } from './chart.js'
 import { APP, Dac, DacError, PRESETS, hasReport } from './dac.js'
 import { LIMITS, LOUD, TYPES, bassAt, clean, encodeName, decodeName, formatEq, fromLink, parseEq, toLink, clamp } from './dsp.js'
 import { ROM, Rom, backup, inspect, install, keepBackup, keptBackup, restore, sameUnit } from './rom.js'
+import { scene } from './scene.js'
 import { TEXT } from './text.js'
 import { button, check, download, h, openFile, select, slider } from './ui.js'
 
@@ -12,7 +13,7 @@ const REPO = 'https://github.com/flopsy2iqq/fathom'
 const COLOURS = ['none', '#d33a2c', '#2f9e44', '#e0b100', '#2f6fd6', '#b33fb5', '#17a2b8', '#ffffff']
 
 let lang = memory.lang ?? (navigator.language?.startsWith('ru') ? 'ru' : 'en')
-const t = (key, x, n) => (TEXT[lang][key] ?? key).replace('{x}', x ?? '').replace('{n}', n ?? '').trim()
+const t = (key, x, n) => (TEXT[lang][key] ?? key).replace('{x}', x ?? '').replace('{n}', n ?? '').replace(/(\d) (?=дБ|Гц|кГц|мс|dB|Hz|kHz|ms)/g, '$1\u00a0').trim()
 const decimal = x => (lang === 'ru' ? String(x).replace('.', ',') : String(x))
 const inDb = x => t('db', `${x > 0 ? '+' : x < 0 ? '−' : ''}${decimal(Math.abs(x).toFixed(1).replace(/\.0$/, ''))}`)
 
@@ -34,8 +35,9 @@ const state = {
   link: null, dac: null, rom: null, demo: null, busy: '', progress: 0, message: '',
   slot: 0, presets: [starting('deep'), ...Array(PRESETS - 1).fill(null)], preset: null, saved: true, flat: false, rate: 48000, volume: 0,
   global: { active: 0, light: 0, click1: 1, click2: 0, click3: 0, hold: 0, cap: 0, bassLevel: 2 }, stock: null,
-  tab: memory.tab ?? 'bass', test: null, flash: null, agreed: false, finished: null,
+  view: 'sound', tab: memory.tab ?? 'bass', test: null, flash: null, agreed: false, finished: null,
   broken: false, // a write failed and the flash was not read since
+  updating: false, // the DAC left for the boot ROM
 }
 state.preset = state.presets[0]
 let undo = [], redo = [], lastEdit = ''
@@ -179,12 +181,13 @@ async function attach(device) {
     state.flash = state.finished = null
     state.agreed = false
     state.tab = 'firmware'
+    state.updating = false
     build()
     await state.rom.hello()
     return
   }
   state.rom = null
-  state.broken = false
+  state.broken = state.updating = false
   const dac = state.dac = new Dac(device)
   build()
   await dac.identify()
@@ -233,7 +236,6 @@ function drop() {
   state.dac?.lost()
   state.rom?.lost()
   Object.assign(state, { link: null, dac: null, rom: null, test: null, flat: false, busy: '' })
-  $('levels').classList.remove('live')
 }
 const start = run(async () => {
   Object.assign(state, { busy: 'starting', message: '' })
@@ -298,7 +300,7 @@ async function meter() {
     try {
       if (!document.hidden) {
         const dac = state.dac, m = await dac.meters()
-        showLevels(m)
+        hear(m)
         if (m.rate && m.rate !== state.rate || m.volume !== state.volume) {
           state.rate = m.rate || state.rate
           state.volume = m.volume
@@ -322,24 +324,14 @@ async function meter() {
   }
   meter.on = false
 }
-function buildLevels() {
-  const column = key => (level[key] = h('i'), h('div', { class: 'level' }, h('div', { class: 'tube' }, level[key]), h('span', {}, t(key))))
-  level.held = h('i')
-  level.text = h('p')
-  $('levels').setAttribute('aria-label', t('levels'))
-  $('levels').replaceChildren(h('div', { class: 'tubes' }, column('input'), column('output'),
-    h('ol', { 'aria-hidden': 'true' }, ['0', '−12', '−24', '−36', '−48'].map(x => h('li', {}, x)))), level.text)
-  level.output.after(level.held)
-}
-function showLevels(m) {
-  const share = x => clamp(1 + 20 * Math.log10(Math.max(x, 1e-6)) / 48, 0, 1), held = Math.min(1, m.reduction)
-  level.input.style.setProperty('--v', share(m.input))
-  level.output.style.setProperty('--v', share(m.output))
-  level.held.style.setProperty('--v', 1 - share(held))
-  const text = m.playing ? [t('rateMeter', decimal(+(m.rate / 1000).toFixed(1))), t('loadMeter', Math.round(100 * m.load)),
-    held < 0.944 ? t('held', decimal((20 * Math.log10(held)).toFixed(1)).replace('-', '−')) : ''].filter(Boolean).join('\n') : t('noSound')
-  if (level.text.textContent !== text) level.text.textContent = text
-  $('levels').classList.toggle('live', m.playing)
+let status = ''
+function hear(m) {
+  const share = clamp(1 + 20 * Math.log10(Math.max(m.output, 1e-6)) / 48, 0, 1), held = Math.min(1, m.reduction)
+  pearl.feed(m.playing ? share : 0, state.flat ? 0 : state.preset.bass / LIMITS.bass[1])
+  status = m.playing ? [t('rateMeter', decimal(+(m.rate / 1000).toFixed(1))), t('loadMeter', Math.round(100 * m.load)),
+    held < 0.944 ? t('held', decimal((20 * Math.log10(held)).toFixed(1)).replace('-', '−')) : ''].filter(Boolean).join(', ') : t('noSound')
+  const line = $('status')
+  if (line && line.textContent !== status) line.textContent = status
 }
 
 // ---- page ----------------------------------------------------------------------------------
@@ -347,14 +339,27 @@ let bindings = []
 const bind = (control, read) => { bindings.push(() => control.show(read())); return control.node }
 const param = (key, label, format, more = {}) =>
   bind(slider({ label: t(label), limits: LIMITS[key], format, input: v => change({ [key]: v }), ...more }), () => state.preset[key])
+const more = (label, ...children) => h('details', {}, h('summary', {}, t(label)), h('div', { class: 'group' }, children))
 const live = () => state.dac?.state === 'fathom'
 
-const chart = new Chart($('plot'), {
+const pearl = scene($('scene'))
+const chart = new Chart(h('div', { id: 'plot' }), {
   move: changeBand,
   bass: changes => change(changes),
-  toggle: i => changeBand(i, { on: !state.preset.bands[i].on }),
+  add: addBand,
+  remove: removeBand,
   select: id => { if (chart.selected !== id) { chart.selected = id; refresh() } },
 }, t)
+function addBand(hz, db) {
+  const i = state.preset.bands.findIndex(b => !b.on)
+  if (i < 0) return toast(t('bandsFull'))
+  chart.selected = i
+  changeBand(i, { on: true, type: 'peak', hz, db, q: 1 })
+}
+function removeBand(i) {
+  chart.selected = null
+  changeBand(i, { on: false })
+}
 
 function refresh() {
   const p = state.preset
@@ -363,156 +368,156 @@ function refresh() {
   for (const update of bindings) update()
 }
 
-function buildBar() {
+// The sections that make sense right now. The first one is the fallback.
+function views() {
+  const s = state
+  if (s.rom || !s.dac && (s.updating || s.broken)) return ['settings']
+  return live() && s.busy !== 'starting' ? ['sound', 'eq', 'settings'] : s.dac ? ['sound', 'settings'] : ['sound']
+}
+const show = view => { state.view = view; build() }
+
+function buildBar(open) {
   const s = state, where = s.demo ? 'demoOn' : s.rom ? 'USB20' : live() ? (s.dac.installed ? 'installedState' : 'trial') : s.dac ? 'stockState' : 'offline'
   $('bar').replaceChildren(
-    h('h1', {}, h('img', { src: 'icon.svg', alt: '', width: 30, height: 30 }), 'Fathom'),
-    h('p', { class: s.link ? 'state on' : 'state' }, t(where), live() && !s.demo ? ` ${s.dac.fathom}` : ''),
-    h('div', { class: 'row' },
-      button(t('language'), () => { lang = lang === 'ru' ? 'en' : 'ru'; remember({ lang }); build() }, { class: 'plain', lang: lang === 'ru' ? 'en' : 'ru' }),
-      button('', () => {
-        const now = document.documentElement.dataset.theme ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'night' : 'day')
-        const theme = now === 'night' ? 'day' : 'night'
-        document.documentElement.dataset.theme = theme
-        remember({ theme })
-      }, { class: 'plain theme', 'aria-label': t('theme'), title: t('theme') }),
-      s.link ? button(t('disconnect'), run(async () => { const d = s.link; forgetStore(); drop(); s.demo = null; await d.close(); build() }), { disabled: ['reading', 'writing'].includes(s.busy) })
-        : button(t('connect'), run(connect), { class: 'main', disabled: !navigator.hid })))
+    h('h1', {}, 'Fathom'), h('p', {}, t(where)),
+    h('nav', { 'aria-label': t('title') }, open.length > 1 && open.map(key => button(t(key), () => show(key), { id: `view-${key}`, 'aria-current': key === s.view ? 'page' : null })),
+      button(t('language'), () => { lang = lang === 'ru' ? 'en' : 'ru'; remember({ lang }); build() }, { id: 'language', lang: lang === 'ru' ? 'en' : 'ru' })))
 }
-function buildNotice() {
-  const s = state, parts = []
-  if (s.message) parts.push(h('p', { class: 'error', role: 'alert' }, s.message))
-  if (s.busy === 'starting') parts.push(h('p', {}, t('starting')), h('progress', { max: 1, value: s.progress }))
-  else if (s.dac?.state === 'stock') parts.push(h('div', { class: 'offer' }, h('p', {}, t('startTrialWhy')), button(t('startTrial'), start, { class: 'main big' })))
-  else if (!s.link) {
-    parts.push(h('div', { class: 'offer' }, h('div', {}, h('h2', {}, t('tagline')), h('p', {}, navigator.hid ? `${t('welcome')} ${t('welcomeMore')}` : t('noHid'))),
-      h('div', { class: 'row' }, navigator.hid && button(t('connect'), run(connect), { class: 'main big' }), button(t('demo'), run(startDemo), { class: 'big' }))))
-  }
-  $('notice').replaceChildren(...parts)
-  $('notice').hidden = !parts.length
-}
-function buildBank() {
-  const s = state
-  const slots = h('div', { class: 'slots', role: 'tablist', 'aria-label': t('presets') }, s.presets.map((p, i) => {
-    const b = button('', run(async () => {
-      if (!p) { state.presets[i] = clean({ name: '' }) }
-      forgetStore()
-      if (live()) {
-        await s.dac.putPreset(s.slot, s.preset)
-        if (!p) await s.dac.putPreset(i, clean({ name: `${i + 1}` }))
-        await s.dac.choose(i)
-      }
-      pick(i)
-      build()
-      send()
-    }), { role: 'tab', class: p ? 'slot' : 'slot empty', 'aria-selected': i === s.slot ? 'true' : 'false' })
-    const name = h('span')
-    bindings.push(() => {
-      const now = s.presets[i]
-      name.textContent = now ? now.name || t('empty') : t('empty')
-      b.style.setProperty('--lamp', now?.led ? COLOURS[now.led] : 'transparent')
-      b.style.setProperty('--ring', now?.led === 7 ? 'var(--edge)' : 'transparent')
-    })
-    b.append(h('b', {}, String(i + 1)), name)
-    return b
-  }))
-  const title = h('input', { type: 'text', maxLength: 24, 'aria-label': t('presetName'), spellcheck: false, autocomplete: 'off',
-    oninput: () => { const cut = decodeName(encodeName(title.value)); if (cut !== title.value) title.value = cut; change({ name: cut }) } })
-  const status = h('p', { class: 'saved' }), back = button(t('undo'), () => step(undo, redo)), forth = button(t('redo'), () => step(redo, undo))
-  const save = button(t('savePreset'), run(async () => {
-    forgetStore()
-    await s.dac.putPreset(s.slot, s.preset)
-    await sending
-    const where = await s.dac.save()
-    s.saved = true
-    toast(t(where === 'flash' ? 'savedFlash' : 'savedRam'))
-    refresh()
-  }), { class: 'main' })
-  const compare = button('', run(async () => { s.flat = !s.flat; refresh(); if (live()) await s.dac.bypass(s.flat) }), { class: 'compare' })
+function buildActions() {
+  const s = state, bar = $('actions')
+  bar.hidden = !live() || !!s.busy || !!s.test
+  if (bar.hidden) return
+  const compare = button('', run(async () => { s.flat = !s.flat; refresh(); await s.dac.bypass(s.flat) }), { id: 'compare' })
+  const back = button(t('undo'), () => step(undo, redo), { id: 'undo' }), save = button(t('savePreset'), run(savePresets), { id: 'save', class: 'main' })
   bindings.push(() => {
-    if (title !== document.activeElement) title.value = s.preset.name
-    status.textContent = s.saved || !live() ? '' : t('unsaved')
-    back.disabled = !undo.length
-    forth.disabled = !redo.length
-    save.disabled = !live()
     compare.textContent = t(s.flat ? 'comparing' : 'compare')
     compare.setAttribute('aria-pressed', s.flat)
+    back.hidden = !undo.length
+    save.hidden = s.saved
   })
-  $('bank').replaceChildren(slots, h('div', { class: 'row tools' }, title, compare, h('span', { class: 'space' }), status, back, forth,
-    button(t('share'), run(async () => { await navigator.clipboard.writeText(`${location.origin}${location.pathname}#p=${toLink(s.preset)}`); toast(t('shared')) })), save))
+  bar.replaceChildren(compare, back, save)
+}
+async function savePresets() {
+  forgetStore()
+  await state.dac.putPreset(state.slot, state.preset)
+  await sending
+  const where = await state.dac.save()
+  state.saved = true
+  toast(t(where === 'flash' ? 'savedFlash' : 'savedRam'))
+  refresh()
+}
+async function choose(i) {
+  const s = state
+  forgetStore()
+  await s.dac.putPreset(s.slot, s.preset)
+  if (!s.presets[i]) {
+    s.presets[i] = clean({ name: t('newPreset') })
+    await s.dac.putPreset(i, s.presets[i])
+    s.saved = false
+  }
+  await s.dac.choose(i)
+  pick(i)
+  build()
+  send()
+}
+
+function soundView() {
+  const s = state
+  if (s.busy === 'starting') return [h('h2', {}, t('starting')), h('progress', { max: 1, value: s.progress })]
+  if (!s.link) {
+    return [h('h2', {}, t('connectTitle')), h('p', {}, t(navigator.hid ? 'welcome' : 'noHid')),
+      h('div', { class: 'row' }, navigator.hid && button(t('connect'), run(connect), { class: 'main' }), button(t('demo'), run(startDemo)))]
+  }
+  if (!live()) return s.dac?.state === 'stock' ? [h('h2', {}, t('found')), h('p', {}, t('startTrialWhy')), h('div', { class: 'row' }, button(t('startTrial'), start, { class: 'main' }))] : []
+
+  const number = h('output', { class: 'number', for: 'bass' }), [min, max, stepBy, normal] = LIMITS.bass
+  const range = h('input', { type: 'range', id: 'bass', min, max, step: stepBy, 'aria-label': t('bass'),
+    oninput: () => change({ bass: +range.value }), ondblclick: () => change({ bass: normal }) })
+  bindings.push(() => {
+    const db = s.preset.bass
+    range.value = db
+    range.style.setProperty('--at', `${100 * (db - min) / (max - min)}%`)
+    range.setAttribute('aria-valuetext', inDb(db))
+    number.textContent = db ? `+${decimal(db)}` : '0'
+    number.classList.toggle('off', s.flat)
+  })
+  const free = s.presets.indexOf(null)
+  return [
+    h('p', { class: 'dial' }, number, h('span', {}, t('bassUnit'))), range,
+    h('div', { class: 'presets', role: 'group', 'aria-label': t('presets') }, s.presets.map((p, i) => {
+      if (!p) return null
+      const b = button('', run(() => choose(i)), { id: `preset-${i}`, 'aria-pressed': String(i === s.slot) })
+      bindings.push(() => { b.textContent = s.presets[i]?.name || i + 1 })
+      return b
+    }), free >= 0 && button('+', run(() => choose(free)), { 'aria-label': t('newPreset'), title: t('newPreset') })),
+  ]
+}
+
+function eqView() {
+  const chosen = () => { const i = chart.selected; return Number.isInteger(i) && state.preset.bands[i].on ? i : -1 }
+  const cell = (key, label, min, max, stepBy) => {
+    const input = h('input', { type: 'number', id: `band-${key}`, min, max, step: stepBy, onchange: () => { if (input.value !== '') changeBand(chosen(), { [key]: clamp(+input.value, min, max) }) } })
+    bindings.push(() => { if (chosen() >= 0 && input !== document.activeElement) input.value = +state.preset.bands[chosen()][key].toFixed(2) })
+    return h('label', {}, t(label), input)
+  }
+  const type = h('select', { id: 'band-type', onchange: () => changeBand(chosen(), { type: type.value }) }, TYPES.map(k => h('option', { value: k }, t(k))))
+  const editor = h('div', { class: 'editor' }, h('label', {}, t('type'), type), cell('hz', 'frequency', 20, 20000, 1), cell('db', 'gain', -15, 15, 0.5), cell('q', 'q', 0.1, 10, 0.1),
+    button(t('removeBand'), () => removeBand(chosen())))
+  const help = h('p', { class: 'hint' }, t('chartHelp')), fast = h('p', { class: 'hint' }, t('fast'))
+  bindings.push(() => {
+    editor.hidden = chosen() < 0
+    help.hidden = !editor.hidden
+    fast.hidden = state.rate <= 200000
+    if (chosen() >= 0) type.value = state.preset.bands[chosen()].type
+  })
+  return [
+    chart.host,
+    h('div', { class: 'under' }, editor, help, button(t('addBand'), () => addBand(1000, 3), { id: 'add' })),
+    fast,
+    more('more', param('pre', 'pre', inDb, { hint: t('preHint') }),
+      h('div', { class: 'row' }, button(t('importEq'), importEq), button(t('exportEq'), () => download(`${state.preset.name || 'fathom'}.txt`, formatEq(state.preset), 'text/plain')),
+        button(t('fromStock'), run(async () => change({ bands: await state.dac.stockEq(), pre: 0 }))), button(t('resetEq'), () => change({ bands: [], pre: 0 })))),
+  ]
 }
 
 const PANELS = {
   bass() {
-    const left = h('p', { class: 'say' })
+    const left = h('p', { class: 'hint' })
     bindings.push(() => {
       const p = state.preset, rest = bassAt(p, LOUD)
       left.textContent = p.bass ? (rest >= p.bass ? t('bassFull') : t('bassNow', inDb(rest))) : ''
     })
     return [
-      h('div', { class: 'group lead' }, param('bass', 'boost', inDb, { hint: t('boostHint') }), left),
-      h('div', { class: 'group' }, param('bassHz', 'bassHz', x => t('hz', x), { hint: t('bassHzHint') }), param('bassLimit', 'bassLimit', inDb, { hint: t('bassLimitHint') }),
-        param('subsonic', 'subsonic', x => (x < 5 ? t('off') : t('hz', x)), { hint: t('subsonicHint') })),
-      h('div', { class: 'group' }, param('harm2', 'harm2', x => t('percent', x), { hint: t('harmHint') }), param('harm3', 'harm3', x => t('percent', x)), param('harmHz', 'harmHz', x => t('hz', x))),
-      h('details', {}, h('summary', {}, t('timing')), h('div', { class: 'group' }, param('bassAttack', 'bassAttack', x => t('ms', x)), param('bassRelease', 'bassRelease', x => t('ms', x)))),
-      h('h3', {}, t('start')), h('p', { class: 'hint' }, t('startHint')),
-      startList(),
+      h('div', { class: 'group' }, param('bass', 'boost', inDb), param('bassHz', 'bassHz', x => t('hz', x), { hint: t('bassHzHint') }), param('harm2', 'harm2', x => t('percent', x), { hint: t('harmHint') })), left,
+      more('fine', param('bassLimit', 'bassLimit', inDb, { hint: t('bassLimitHint') }), param('subsonic', 'subsonic', x => (x < 5 ? t('off') : t('hz', x)), { hint: t('subsonicHint') }),
+        param('harm3', 'harm3', x => t('percent', x)), param('harmHz', 'harmHz', x => t('hz', x)),
+        param('bassAttack', 'bassAttack', x => t('ms', x)), param('bassRelease', 'bassRelease', x => t('ms', x))),
     ]
   },
-  eq() {
-    const rows = state.preset.bands.map((_, i) => {
-      const cell = (key, label, min, max, stepBy) => {
-        const input = h('input', { type: 'number', min, max, step: stepBy, 'aria-label': `${t('band')} ${i + 1}, ${t(label)}`,
-          onfocus: () => { chart.selected = i; refresh() },
-          onchange: () => { if (input.value !== '') changeBand(i, { [key]: clamp(+input.value, min, max), on: true }) } })
-        bindings.push(() => { if (input !== document.activeElement) input.value = +state.preset.bands[i][key].toFixed(2) })
-        return h('td', {}, input)
-      }
-      const on = h('input', { type: 'checkbox', 'aria-label': `${t('band')} ${i + 1}, ${t('on')}`, onchange: () => changeBand(i, { on: on.checked }) })
-      const type = h('select', { 'aria-label': `${t('band')} ${i + 1}, ${t('type')}`, onchange: () => changeBand(i, { type: type.value, on: true }) }, TYPES.map(k => h('option', { value: k }, t(k))))
-      const row = h('tr', {}, h('th', { scope: 'row' }, h('label', { class: 'check' }, on, String(i + 1))), h('td', {}, type), cell('hz', 'frequency', 20, 20000, 1), cell('db', 'gain', -15, 15, 0.5), cell('q', 'q', 0.1, 10, 0.1))
-      bindings.push(() => {
-        const b = state.preset.bands[i]
-        on.checked = b.on
-        type.value = b.type
-        row.className = `${b.on ? '' : 'off'} ${chart.selected === i ? 'selected' : ''}`
-      })
-      return row
-    })
-    const fast = h('p', { class: 'hint' }, t('fast'))
-    bindings.push(() => { fast.hidden = state.rate <= 200000 })
-    return [
-      h('div', { class: 'row' }, button(t('importEq'), importEq), button(t('exportEq'), () => download(`${state.preset.name || 'fathom'}.txt`, formatEq(state.preset), 'text/plain')),
-        state.dac && button(t('fromStock'), run(async () => { change({ bands: await state.dac.stockEq(), pre: 0 }); build() })),
-        button(t('resetEq'), () => { change({ bands: [], pre: 0 }); build() })),
-      fast, h('p', { class: 'hint' }, t('chartHelp')),
-      h('div', { class: 'wide' }, h('table', {}, h('thead', {}, h('tr', {}, ['band', 'type', 'frequency', 'gain', 'q'].map(k => h('th', { scope: 'col' }, t(k), k === 'frequency' ? `, ${t('hz')}` : k === 'gain' ? `, ${t('db')}` : '')))), h('tbody', {}, rows))),
-      h('div', { class: 'group' }, param('pre', 'pre', inDb, { hint: t('preHint') })),
-    ]
-  },
-  space: () => [
-    h('div', { class: 'group' }, param('cross', 'cross', x => (x ? t('percent', x) : t('off')), { hint: t('crossHint') }), param('crossHz', 'crossHz', x => t('hz', x))),
-    h('div', { class: 'group' }, param('width', 'width', x => t('percent', x), { hint: t('widthHint') }),
-      param('balance', 'balance', x => (x ? t(x < 0 ? 'balanceLeft' : 'balanceRight', decimal(Math.abs(x))) : t('centre')))),
-    h('div', { class: 'group' }, bind(check({ label: t('mono'), input: mono => change({ mono }) }), () => state.preset.mono), bind(check({ label: t('swap'), input: swap => change({ swap }) }), () => state.preset.swap)),
-  ],
   volume() {
     const s = state, offset = s.stock?.offset
     return [
-      offset ? h('div', { class: 'offer' }, h('p', {}, h('b', {}, t('offset')), ' ', t('offsetHint', decimal(Math.abs(offset)))), button(t('offsetReset'), run(async () => {
+      offset ? h('div', { class: 'offer' }, h('p', {}, t('offsetHint', decimal(Math.abs(offset)))), button(t('offsetReset'), run(async () => {
         if (offset < 0 && !await ask(t('offsetWarn', decimal(-offset)), t('offsetReset'))) return
         await s.dac.setStock('offset', 0)
         s.stock = await s.dac.stockSettings()
         build()
       }))) : null,
-      h('div', { class: 'group' }, param('loud', 'loud', x => (x ? t('percent', x) : t('off')), { hint: t('loudHint') }),
-        bind(slider({ label: t('cap'), hint: t('capHint'), limits: [0, 50, 1, 0], format: x => (x ? t('db', `−${x}`) : t('capOff')), input: run(x => setGlobal('cap', 2 * x)) }), () => Math.min(50, s.global.cap / 2))),
-      h('div', { class: 'group' }, param('ceiling', 'ceiling', inDb, { hint: t('ceilingHint') }), param('release', 'release', x => t('ms', x))),
+      h('div', { class: 'group' },
+        bind(slider({ label: t('cap'), hint: t('capHint'), limits: [0, 50, 1, 0], format: x => (x ? t('db', `−${x}`) : t('capOff')), input: run(x => setGlobal('cap', 2 * x)) }), () => Math.min(50, s.global.cap / 2)),
+        param('loud', 'loud', x => (x ? t('percent', x) : t('off')), { hint: t('loudHint') })),
+      more('fine', param('ceiling', 'ceiling', inDb, { hint: t('ceilingHint') }), param('release', 'release', x => t('ms', x))),
     ]
   },
+  space: () => [
+    h('div', { class: 'group' }, param('cross', 'cross', x => (x ? t('percent', x) : t('off')), { hint: t('crossHint') }), param('width', 'width', x => t('percent', x), { hint: t('widthHint') }),
+      param('balance', 'balance', x => (x ? t(x < 0 ? 'balanceLeft' : 'balanceRight', decimal(Math.abs(x))) : t('centre')))),
+    more('fine', param('crossHz', 'crossHz', x => t('hz', x)), bind(check({ label: t('mono'), input: mono => change({ mono }) }), () => state.preset.mono),
+      bind(check({ label: t('swap'), input: swap => change({ swap }) }), () => state.preset.swap)),
+  ],
   buttons() {
     const actions = ['none', 'play', 'next', 'previous', 'volUp', 'volDown', 'presetNext', 'presetPrevious', 'bypass', 'bassStep', 'mute', 'voice']
-    const tracks = !live() || state.dac.installed
+    const tracks = state.dac.installed
     const press = name => bind(select({ label: t(name), options: actions.map((k, i) => [i, t(k), !tracks && (i === 2 || i === 3)]), input: run(v => setGlobal(name, v)) }), () => state.global[name])
     const lamps = h('div', { class: 'lamps', role: 'radiogroup', 'aria-label': t('lightColour') }, COLOURS.map((colour, i) => {
       const b = button('', () => change({ led: i }), { role: 'radio', 'aria-label': `${t('lightColour')} ${i}`, style: `--lamp:${colour === 'none' ? 'transparent' : colour}` })
@@ -523,13 +528,23 @@ const PANELS = {
       h('p', { class: 'hint' }, t('buttonHint'), tracks ? '' : ` ${t('trackHint')}`),
       h('div', { class: 'group' }, ['click1', 'click2', 'click3', 'hold'].map(press)),
       h('div', { class: 'group' }, bind(select({ label: t('light'), options: ['lightStock', 'lightOff', 'lightPreset', 'lightClip'].map((k, i) => [i, t(k)]), input: run(v => setGlobal('light', v)) }), () => state.global.light),
-        h('div', { class: 'control' }, h('span', { class: 'label' }, t('lightColour')), lamps),
+        h('div', { class: 'control pick' }, h('span', { class: 'label' }, t('lightColour')), lamps),
         bind(select({ label: t('bassLevel'), options: [[2, t('full')], [1, t('half')], [0, t('off')]], input: run(v => setGlobal('bassLevel', v)) }), () => state.global.bassLevel)),
+    ]
+  },
+  presets() {
+    const title = h('input', { type: 'text', id: 'name', maxLength: 24, spellcheck: false, autocomplete: 'off',
+      oninput: () => { const cut = decodeName(encodeName(title.value)); if (cut !== title.value) title.value = cut; change({ name: cut }) } })
+    bindings.push(() => { if (title !== document.activeElement) title.value = state.preset.name })
+    return [
+      h('div', { class: 'group' }, h('div', { class: 'control pick' }, h('label', { for: 'name' }, t('presetName')), title)),
+      h('div', { class: 'row' }, button(t('share'), run(async () => { await navigator.clipboard.writeText(`${location.origin}${location.pathname}#p=${toLink(state.preset)}`); toast(t('shared')) }))),
+      h('h3', {}, t('start')), startList(),
     ]
   },
   hardware() {
     const s = state
-    if (!s.stock) return [h('p', {}, t('welcome'))]
+    if (!s.stock) return []
     const pickStock = (name, label, options, hint, warn) => bind(select({ label: t(label), hint: hint && t(hint), options, input: run(async v => {
       if (!warn || !warn(v) || await ask(t('gainWarn'), t('apply'))) await s.dac.setStock(name, v)
       s.stock = await s.dac.stockSettings()
@@ -538,14 +553,13 @@ const PANELS = {
     return [
       h('p', { class: 'hint' }, t('hardwareHint')),
       h('div', { class: 'group' }, pickStock('gain', 'outputGain', [[1, t('gainHigh')], [0, t('gainLow')]], 'gainHint', v => v === 1),
-        pickStock('filter', 'filter', [1, 2, 3, 4, 5].map(i => [i, t(`filter${i}`)]), 'filterHint'), pickStock('amp', 'amp', [[1, t('ampH')], [0, t('ampAb')]], 'ampHint')),
-      h('div', { class: 'group' }, bind(check({ label: t('lamp'), input: run(v => s.dac.setStock('lamp', v ? 1 : 0).then(() => { s.stock.lamp = v ? 1 : 0 })) }), () => !!s.stock.lamp),
-        bind(slider({ label: t('mic'), limits: [-24, 24, 1, 0], format: inDb, input: run(v => { s.stock.mic = v; clearTimeout(s.micTimer); s.micTimer = setTimeout(run(() => s.dac.setStock('mic', v)), 400) }) }), () => clamp(s.stock.mic, -24, 24))),
+        pickStock('amp', 'amp', [[1, t('ampH')], [0, t('ampAb')]], 'ampHint'), pickStock('filter', 'filter', [1, 2, 3, 4, 5].map(i => [i, t(`filter${i}`)]), 'filterHint')),
+      more('fine', bind(slider({ label: t('mic'), limits: [-24, 24, 1, 0], format: inDb, input: run(v => { s.stock.mic = v; clearTimeout(s.micTimer); s.micTimer = setTimeout(run(() => s.dac.setStock('mic', v)), 400) }) }), () => clamp(s.stock.mic, -24, 24)),
+        bind(check({ label: t('lamp'), input: run(v => s.dac.setStock('lamp', v ? 1 : 0).then(() => { s.stock.lamp = v ? 1 : 0 })) }), () => !!s.stock.lamp)),
     ]
   },
   listen() {
     const s = state, test = s.test, N = 8
-    if (!live()) return [h('p', {}, t('listenIntro')), h('p', { class: 'hint' }, t('welcome'))]
     const play = async side => {
       test.side = side
       await s.dac.bypass(test.order[test.round] === side)
@@ -562,24 +576,24 @@ const PANELS = {
     if (!test) {
       const r = s.result
       return [h('p', {}, t('listenIntro')), h('p', { class: 'hint' }, t('listenNeed')),
-        r !== undefined && r !== null ? h('div', { class: 'offer' }, h('p', {}, h('b', {}, t('listenResult', r, N)), ' ', t(r >= 7 ? 'listenPrefer' : r <= 1 ? 'listenFlat' : 'listenNone'))) : null,
-        button(t('listenStart'), run(async () => {
+        r !== undefined && r !== null ? h('p', { class: 'say' }, `${t('listenResult', r, N)} ${t(r >= 7 ? 'listenPrefer' : r <= 1 ? 'listenFlat' : 'listenNone')}`) : null,
+        h('div', { class: 'row' }, button(t('listenStart'), run(async () => {
           const bits = crypto.getRandomValues(new Uint8Array(N))
           s.test = { round: 0, wins: 0, order: [...bits].map(x => (x & 1 ? 'A' : 'B')) }
           send()
           await s.dac.bypass(s.test.order[0] === 'A')
           s.test.side = 'A'
           build()
-        }), { class: 'main big' })]
+        }), { class: 'main' }))]
     }
-    const choose = side => run(async () => {
+    const prefer = side => run(async () => {
       if (test.order[test.round] !== side) test.wins++
       if (++test.round === N) return stop(test.wins)
       await play('A')
     })
-    const side = (key, label) => button(t(label), run(() => play(key)), { class: 'big', 'aria-pressed': String(test.side === key) })
+    const side = (key, label) => button(t(label), run(() => play(key)), { id: `side-${key}`, 'aria-pressed': String(test.side === key) })
     return [h('p', { class: 'say' }, t('listenRound', test.round + 1, N)), h('div', { class: 'row sides' }, side('A', 'listenA'), side('B', 'listenB')),
-      h('p', {}, t('listenChoose')), h('div', { class: 'row' }, button(t('chooseA'), choose('A'), { class: 'main' }), button(t('chooseB'), choose('B'), { class: 'main' }), button(t('listenStop'), run(() => stop(null))))]
+      h('p', {}, t('listenChoose')), h('div', { class: 'row' }, button(t('chooseA'), prefer('A'), { class: 'main' }), button(t('chooseB'), prefer('B'), { class: 'main' }), button(t('listenStop'), run(() => stop(null))))]
   },
   firmware() {
     const s = state, busy = !!s.busy
@@ -588,8 +602,7 @@ const PANELS = {
       build()
       try { await job() } finally { s.busy = ''; build() }
     })
-    const stepBox = (title, text, done, ...children) => h('li', { class: done ? 'done' : '' }, h('h3', {}, t(title)), h('p', { class: 'hint' }, t(text)), h('div', { class: 'row' }, children))
-    const atRom = !!s.rom, known = !!s.flash && s.flash.kind !== 'unknown', shelf = s.demo ? (s.demo.shelf ??= {}) : localStorage
+    const kind = s.flash?.kind, shelf = s.demo ? (s.demo.shelf ??= {}) : localStorage
     // The jobs take the page's own hash in the demo, because its flash holds no stock code.
     const write = (last, job) => work('writing', async () => {
       const rom = s.rom, hash = s.demo ? await demoHash() : undefined
@@ -607,43 +620,44 @@ const PANELS = {
         throw new DacError('halfway', e.message)
       }
       s.message = ''
-      toast(t(last))
       s.finished = last
     })
-    const kept = s.flash?.kind === 'unknown' && keptBackup(shelf)
+    const kept = kind === 'unknown' && keptBackup(shelf), locked = busy || !s.agreed
+    const restart = main => button(t('reboot'), run(async () => { s.busy = 'leaving'; await s.rom.reboot(); s.busy = '' }), { disabled: busy || s.broken, class: main ? 'main' : '' })
+    const now = !s.rom ? 0 : !s.flash ? 1 : !s.finished ? 2 : 3
+    const body = [
+      () => [h('p', { class: 'hint' }, t('step1Text')), h('div', { class: 'row' }, s.dac
+        ? button(t('enterUpdate'), run(async () => { s.busy = 'leaving'; s.updating = true; build(); await s.dac.enterUpdate() }), { class: 'main', disabled: busy })
+        : button(t('connectRom'), run(connect), { class: 'main' }))],
+      () => [h('p', { class: 'hint' }, t('step2Text')), h('div', { class: 'row' }, button(t('makeBackup'), work('reading', async () => {
+        const bytes = await backup(s.rom, progress), found = await inspect(bytes, s.demo ? await demoHash(bytes) : undefined)
+        s.flash = { bytes, kind: found }
+        if (found !== 'unknown') s.broken = false
+        if (found === 'stock') keepBackup(bytes, shelf)
+        const name = `black-pearl-${found}-${new Date().toISOString().slice(0, 10)}.bin`
+        if (!s.demo) download(name, bytes)
+        toast(t('backupReady', name))
+      }), { disabled: busy, class: 'main' }), restart())],
+      () => [h('p', {}, t(`flash${kind[0].toUpperCase()}${kind.slice(1)}`)), kind !== 'unknown' && h('p', { class: 'hint' }, t('step3Text')), h('p', { class: 'hint' }, t('risk')),
+        bind(check({ label: t('riskAgree'), enabled: !busy, input: v => { s.agreed = v; build() } }), () => s.agreed),
+        h('div', { class: 'row' },
+          kind !== 'unknown' && button(t(kind === 'fathom' ? 'update' : 'install'), write('installDone', async (bytes, hash) => install(s.rom, bytes, s.demo ? demoImage() : await file('firmware/fathom-flash.bin'), progress, hash)), { disabled: locked, class: 'main' }),
+          ['fathom', 'interrupted'].includes(kind) && button(t('remove'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, null, progress, hash)), { disabled: locked }),
+          kept && sameUnit(s.flash.bytes, kept) && button(t('restoreKept'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, kept, progress, hash)), { disabled: locked, class: 'main' }),
+          button(t('restoreFile'), run(async () => {
+            const chosen = await openFile('.bin'), saved = new Uint8Array(await chosen.arrayBuffer())
+            if (await inspect(saved, s.demo ? await demoHash() : undefined) !== 'stock') { s.message = t('backupBad'); return build() }
+            await write('removeDone', (bytes, hash) => restore(s.rom, bytes, saved, progress, hash))()
+          }), { disabled: locked }), restart())],
+      () => [h('p', { class: 'say' }, t(s.finished)), h('div', { class: 'row' }, restart(true))],
+    ][now]
     return [
-      h('p', {}, t('fwIntro')),
+      now ? null : h('p', {}, t('fwIntro')),
       s.broken && !s.flash && !s.message && !busy ? h('p', { class: 'error', role: 'alert' }, t('e_halfway')) : null,
-      live() && !s.dac.installed ? h('div', { class: 'offer' }, h('p', {}, h('b', {}, t('fwTrial')), ' ', t('fwTrialText')), button(t('stopTrial'), run(async () => { forgetStore(); await s.dac.stop(); build() }))) : null,
-      busy && s.busy !== 'starting' ? h('div', { class: 'offer' }, h('p', { role: 'status' }, t(s.busy === 'writing' ? 'writing' : s.busy === 'reading' ? 'reading' : 'working')), h('progress', { max: 1, value: s.progress })) : null,
-      h('ol', { class: 'steps' },
-        stepBox('step1', 'step1Text', atRom, button(t('enterUpdate'), run(async () => { s.busy = 'leaving'; build(); await s.dac.enterUpdate() }), { disabled: busy || !s.dac }),
-          button(t('connectRom'), run(connect), { disabled: busy && s.busy !== 'leaving' || atRom })),
-        stepBox('step2', 'step2Text', !!s.flash, button(t('makeBackup'), work('reading', async () => {
-          const bytes = await backup(s.rom, progress), kind = await inspect(bytes, s.demo ? await demoHash(bytes) : undefined)
-          s.flash = { bytes, kind }
-          s.finished = null
-          if (kind !== 'unknown') s.broken = false
-          if (kind === 'stock') keepBackup(bytes, shelf)
-          const name = `black-pearl-${kind}-${new Date().toISOString().slice(0, 10)}.bin`
-          if (!s.demo) download(name, bytes)
-          toast(t('backupReady', name))
-        }), { disabled: busy || !atRom, class: atRom && !s.flash ? 'main' : '' }), s.flash && h('p', { class: 'hint' }, t(`flash${s.flash.kind[0].toUpperCase()}${s.flash.kind.slice(1)}`))),
-        h('li', { class: s.finished ? 'done' : '' }, h('h3', {}, t('step3')), h('p', { class: 'hint' }, t('step3Text')), h('p', { class: 'warning' }, t('risk')),
-          bind(check({ label: t('riskAgree'), enabled: !!s.flash && !busy, input: v => { s.agreed = v; build() } }), () => s.agreed),
-          h('div', { class: 'row' },
-            button(t(s.flash?.kind === 'fathom' ? 'update' : 'install'), write('installDone', async (bytes, hash) => install(s.rom, bytes, s.demo ? demoImage() : await file('firmware/fathom-flash.bin'), progress, hash)),
-              { disabled: busy || !known || !s.agreed, class: s.agreed ? 'main' : '' }),
-            button(t('remove'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, null, progress, hash)), { disabled: busy || !['fathom', 'interrupted'].includes(s.flash?.kind) || !s.agreed }),
-            button(t('restoreFile'), run(async () => {
-              const chosen = await openFile('.bin'), saved = new Uint8Array(await chosen.arrayBuffer())
-              if (await inspect(saved, s.demo ? await demoHash() : undefined) !== 'stock') { s.message = t('backupBad'); return build() }
-              await write('removeDone', (bytes, hash) => restore(s.rom, bytes, saved, progress, hash))()
-            }), { disabled: busy || !s.flash || !s.agreed }),
-            kept && sameUnit(s.flash.bytes, kept) && button(t('restoreKept'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, kept, progress, hash)), { disabled: busy || !s.agreed, class: s.agreed ? 'main' : '' })),
-          s.finished && h('p', { class: 'say' }, t(s.finished))),
-        h('li', {}, h('h3', {}, t('step4')), h('div', { class: 'row' }, button(t('reboot'), run(async () => { s.busy = 'leaving'; await s.rom.reboot(); s.busy = '' }), { disabled: busy || !atRom || s.broken, class: s.finished ? 'main' : '' })))),
-      h('p', { class: 'hint' }, t('bypassTip')),
+      live() && !s.dac.installed ? h('div', { class: 'offer' }, h('p', {}, t('fwTrialText')), button(t('stopTrial'), run(async () => { forgetStore(); await s.dac.stop(); build() }))) : null,
+      h('ol', { class: 'steps' }, ['step1', 'step2', 'step3', 'step4'].map((title, i) => h('li', { class: i < now ? 'done' : i === now ? 'now' : '', 'aria-current': i === now ? 'step' : null }, h('h3', {}, t(title)), i === now && body()))),
+      busy && s.busy !== 'starting' ? h('div', { class: 'work' }, h('p', { role: 'status' }, t(s.busy === 'writing' ? 'writing' : s.busy === 'reading' ? 'reading' : 'working')), h('progress', { max: 1, value: s.progress })) : null,
+      h('details', {}, h('summary', {}, t('trouble')), h('p', { class: 'hint' }, t('bypassTip'))),
     ]
   },
 }
@@ -654,6 +668,17 @@ function startList() {
     return b
   }))
 }
+function settingsView() {
+  const s = state, open = live() ? Object.keys(PANELS) : s.dac ? ['firmware', 'hardware'] : ['firmware']
+  const tab = open.includes(s.tab) ? s.tab : open[0], locked = ['reading', 'writing'].includes(s.busy)
+  return [
+    h('nav', { id: 'nav', 'aria-label': t('settings') }, open.map(key => button(t(key), () => { s.tab = key; remember({ tab: key }); build() }, { id: `tab-${key}`, 'aria-current': key === tab ? 'page' : null }))),
+    h('section', { id: 'panel' }, h('h2', {}, t(tab)), PANELS[tab]()),
+    h('footer', {}, live() && h('span', { id: 'status' }, status), h('a', { href: REPO }, t('repo')),
+      s.link && button(t('disconnect'), run(async () => { const d = s.link; forgetStore(); drop(); s.demo = null; s.view = 'sound'; await d.close(); build() }), { disabled: locked })),
+  ]
+}
+
 let demoSum
 async function demoHash(bytes) {
   const { sha256 } = await import('./rom.js')
@@ -677,7 +702,6 @@ function importEq() {
       if (!bands.length) { note.textContent = t('importNone'); return }
       box.close()
       change({ pre, bands })
-      build()
       toast([t('importDone', bands.length), skipped.length ? t('importSkipped', skipped.length) : ''].filter(Boolean).join('. '))
     }, { class: 'main' }),
     button(t('chooseFile'), async () => { const f = await openFile('.txt,.cfg,text/plain'); text.value = await f.text() }), button(t('cancel'), () => box.close())))
@@ -685,20 +709,20 @@ function importEq() {
 }
 
 function build() {
-  const focus = document.activeElement?.closest('#nav') ? state.tab : null
+  const s = state, focus = document.activeElement?.id, open = views()
   document.documentElement.lang = lang
   document.title = t('title')
   bindings = []
-  if (!PANELS[state.tab]) state.tab = 'bass'
-  buildBar()
-  buildNotice()
-  buildBank()
-  buildLevels()
-  $('nav').setAttribute('aria-label', t('title'))
-  $('nav').replaceChildren(...Object.keys(PANELS).map(key => button(t(key), () => { state.tab = key; remember({ tab: key }); build() }, { 'aria-current': key === state.tab ? 'page' : null, id: `tab-${key}` })))
-  $('panel').replaceChildren(h('h2', {}, t(state.tab)), ...PANELS[state.tab]().filter(Boolean))
-  $('foot').replaceChildren(h('a', { href: REPO }, t('repo')))
-  if (focus) $(`tab-${focus}`).focus()
+  if (!open.includes(s.view)) s.view = open[0]
+  buildBar(open)
+  $('notice').textContent = s.message
+  $('notice').hidden = !s.message
+  $('view').className = s.view
+  $('view').replaceChildren(...(s.view === 'eq' ? eqView() : s.view === 'settings' ? settingsView() : soundView()).filter(Boolean))
+  buildActions()
+  $('scene').hidden = s.view !== 'sound'
+  pearl.show(s.view === 'sound')
+  if (focus) $(focus)?.focus({ preventScroll: true })
   refresh()
 }
 
@@ -710,9 +734,7 @@ document.addEventListener('keydown', e => {
   e.preventDefault()
 })
 addEventListener('beforeunload', e => { if (state.busy === 'writing') e.preventDefault() })
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', refresh)
 
-if (location.hash && !navigator.hid) { const shared = takeShared(); if (shared) state.preset = state.presets[0] = shared }
 build()
 if (navigator.hid) {
   listen(navigator.hid)

@@ -6,27 +6,25 @@
 <title>Fathom</title>
 <meta name="description" content="Open firmware and tuning page for the TRN Black Pearl USB DAC: clean deep bass, equalizer, presets and buttons.">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#e6f1f6">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#08090b">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="stylesheet" href="style.css">
+<link rel="preload" href="fonts/sofia-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/sofia-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="modulepreload" href="src/dsp.js">
 <link rel="modulepreload" href="src/dac.js">
-<link rel="modulepreload" href="src/chart.js">
+<link rel="modulepreload" href="src/scene.js">
 <link rel="modulepreload" href="src/text.js">
-<script src="src/theme.js"></script>
 <script type="module" src="src/app.js"></script>
 </head>
 <body>
+<canvas id="scene" aria-hidden="true"></canvas>
 <header id="bar"></header>
-<main>
-  <section id="sea"><div id="plot"></div><div id="levels"></div></section>
-  <section id="notice" hidden></section>
-  <section id="bank"></section>
-  <div id="desk"><nav id="nav"></nav><section id="panel" tabindex="-1"></section></div>
-</main>
-<footer id="foot"></footer>
+<p id="notice" role="alert" hidden></p>
+<main id="view"></main>
+<div id="actions" hidden></div>
 <div id="toast" role="status" aria-live="polite"></div>
 <dialog id="dialog"></dialog>
 <noscript>Fathom needs JavaScript.</noscript>
