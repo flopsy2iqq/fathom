@@ -18,7 +18,7 @@ Fathom is an overlay on stock firmware 0.6. The stock code keeps running USB, th
 | `0x11b8` | main loop: `jal 0x85d0` answers a control request | `jal` to a gate that waits until the USB buffer is empty |
 | `0x430` | main loop, right after that: paints the status light | jump to `0x44c`, only while Fathom's own light is chosen |
 
-The service writes the second jump itself after it has prepared the first set of coefficients.
+Only the jump at `0x4cb8` is written from outside. The service writes the others itself, the one at `0x157c` after it has prepared the first set of coefficients. Stopping Fathom puts every stock instruction back.
 
 ## Memory
 
