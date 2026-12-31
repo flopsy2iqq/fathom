@@ -6,7 +6,7 @@ Open firmware and a tuning page for the TRN Black Pearl USB DAC. It turns the DA
 
 [Русская версия](README.ru.md)
 
-![The equalizer: ten black pearls on a silver curve, with the numbers of all bands below](docs/equalizer.jpg)
+![The main page: the word Fathom in dark water, with a black pearl for the letter o](docs/home.jpg)
 
 ## Why
 
@@ -24,7 +24,7 @@ Firmware cannot change the earphones. A driver that rolls off at 30 Hz still rol
 
 ## What it does
 
-- Ten-band equalizer: pull a pearl on the curve or type the numbers. Bells, shelves, cuts and notches, ±15 dB
+- Ten-band equalizer: pull a pearl on the curve, use the large sliders, or type the numbers. Bells, shelves, cuts and notches, ±15 dB
 - Fitting to your headphones: pick them from the measurements on Squiglink, pick a target (Harman, oratory1990, AutoEq, JM-1) and get all ten bands. Your own measurement or target file works too
 - Import and export for Squiglink, AutoEQ, Peace and Equalizer APO
 - Crossfeed, stereo width, balance, mono, channel swap
@@ -35,6 +35,8 @@ Firmware cannot change the earphones. A driver that rolls off at 30 Hz still rol
 - Light colour for each preset, and red while the limiter works
 - The stock settings too: digital filter, output voltage, amplifier class, microphone level
 - English and Russian, works offline
+
+![The equalizer: ten black pearls on a silver curve, with large sliders for the selected band](docs/equalizer.jpg)
 
 ![Fitting: the bare headphone, the target and the result](docs/fit.jpg)
 

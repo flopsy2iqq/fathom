@@ -16,11 +16,11 @@ let count = 0
 const id = () => `c${++count}`
 
 // Every control returns { node, show(value) }. show() never calls back.
-export function slider({ label, hint, limits: [min, max, step, normal], format, input, enabled = true }) {
+export function slider({ label, hint, limits: [min, max, step, normal], format, input, ends, enabled = true }) {
   const name = id(), output = h('output', { for: name }), note = hint && h('p', { class: 'hint', id: `${name}h` }, hint)
   const range = h('input', { type: 'range', id: name, min, max, step, disabled: !enabled, 'aria-describedby': note && note.id,
     oninput: () => { show(+range.value); input(+range.value) },
-    ondblclick: () => { show(normal); input(normal) } })
+    ondblclick: () => { if (normal !== undefined) { show(normal); input(normal) } } })
   function show(value) {
     if (+range.value !== value) range.value = value
     // The bright part of the line runs from zero, which may lie in the middle.
@@ -30,7 +30,7 @@ export function slider({ label, hint, limits: [min, max, step, normal], format, 
     output.textContent = format(value)
     range.setAttribute('aria-valuetext', output.textContent)
   }
-  return { node: h('div', { class: 'control' }, h('label', { for: name }, label), output, range, note), show }
+  return { node: h('div', { class: 'control' }, h('label', { for: name }, label), output, range, ends && h('p', { class: 'ends', 'aria-hidden': 'true' }, ends.map(x => h('span', {}, x))), note), show }
 }
 export function select({ label, hint, options, input, enabled = true }) {
   const name = id(), note = hint && h('p', { class: 'hint', id: `${name}h` }, hint)

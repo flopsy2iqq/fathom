@@ -1,7 +1,8 @@
-import { Chart, el } from './chart.js'
+import { Chart, el, zoneOf, ZONES } from './chart.js'
 import { APP, Dac, DacError, PRESETS, hasReport } from './dac.js'
 import { LIMITS, LOUD, TYPES, BAND_LIMITS, clean, clamp, decodeName, encodeName, formatEq, fromLink, hasGain, mainShelf, parseEq, roomFor, shelfAt, toLink, works } from './dsp.js'
 import { fit, level, measurement, parseCurve, parseList, resample, search } from './fit.js'
+import { story } from './home.js'
 import { ROM, Rom, backup, inspect, install, keepBackup, keptBackup, restore, sameUnit } from './rom.js'
 import { scene } from './scene.js'
 import { TARGETS } from './targets.js'
@@ -173,6 +174,7 @@ async function attach(device) {
   if (!device.opened) await device.open().catch(() => { throw new DacError('open') })
   state.message = ''
   state.link = device
+  scrollTo({ top: 0, behavior: 'smooth' })
   state.stock = null
   if (device.vendorId === ROM.vendorId) {
     state.rom = new Rom(device)
@@ -189,7 +191,7 @@ async function attach(device) {
   const dac = state.dac = new Dac(device)
   build()
   await dac.identify()
-  if (dac.state === 'fathom') await enter()
+  if (dac.state === 'fathom') { await enter(); unfold() }
   else if (dac.state === 'other') state.message = t('e_unsupported')
   state.stock = await dac.stockSettings()
   build()
@@ -214,7 +216,6 @@ async function enter() {
   for (const name of ['click1', 'click2', 'click3', 'hold']) if (dac.global[name] === BASS_STEP) await dac.setGlobal(name, 0)
   state.global = { ...dac.global }
   pick(state.global.active)
-  state.view = 'eq'
   state.saved = true
   undo = []
   if (shared) change(shared)
@@ -239,6 +240,7 @@ function pick(i) {
   state.slot = state.global.active = i
   state.preset = state.presets[i] ?? clean()
   state.auto = null
+  chart.selected = null // the page selects the band that does most
   undo = []
   redo = []
 }
@@ -255,7 +257,8 @@ const start = run(async () => {
     await state.dac.start(blob, progress)
     await enter()
   } finally { state.busy = ''; pearl.light(0) }
-  build()
+  if (live()) unfold()
+  else build()
 })
 async function file(path) {
   const reply = await fetch(path)
@@ -337,6 +340,7 @@ async function meter() {
 let status = ''
 function hear(m) {
   const held = Math.min(1, m.reduction)
+  chart.svg.style.setProperty('--beat', m.playing ? clamp(1 + Math.log10(Math.max(m.output, 1e-6)) / 1.6, 0, 1).toFixed(2) : 0)
   status = m.playing ? [t('rateMeter', decimal(+(m.rate / 1000).toFixed(1))), held < 0.944 ? t('held', decimal((20 * Math.log10(held)).toFixed(1)).replace('-', '−')) : ''].filter(Boolean).join(', ') : t('noSound')
   const line = $('status')
   if (line && line.textContent !== status) line.textContent = status
@@ -350,10 +354,28 @@ const param = (key, label, format, more = {}) =>
 const live = () => state.dac?.state === 'fathom'
 
 const pearl = scene($('scene'))
+document.body.classList.toggle('drawn', pearl.drawn)
 const chart = new Chart(h('div', { id: 'plot' }), {
-  move: changeBand,
+  move: (i, changes) => {
+    if (!memory.pulled) { remember({ pulled: true }); chart.host.querySelector('.pullhint')?.classList.add('gone') }
+    changeBand(i, changes)
+  },
   select: id => { if (chart.selected !== id) { chart.selected = id; refresh() } },
-}, t)
+}, t, decimal)
+// The first look at the equalizer: a straight string takes the shape of the preset.
+function unfold() {
+  state.view = 'eq'
+  chart.rest(state.preset)
+  chart.svg.classList.add('fresh')
+  setTimeout(() => chart.svg.classList.remove('fresh'), 1600)
+  glide()
+}
+// Rebuild the page with a soft change from the old picture to the new one.
+function glide() {
+  if (!document.startViewTransition || document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) return build()
+  const change = document.startViewTransition(build)
+  for (const step of [change.ready, change.finished]) step.catch(() => { /* skipped, the page is right anyway */ })
+}
 
 function refresh() {
   const p = state.preset, a = state.auto
@@ -366,15 +388,15 @@ function refresh() {
 function views() {
   const s = state
   if (s.rom || !s.dac && (s.updating || s.broken)) return ['firmware']
-  return live() && s.busy !== 'starting' ? ['eq', 'settings', 'firmware'] : s.dac ? ['start', 'firmware'] : ['start']
+  return live() && s.busy !== 'starting' ? ['start', 'eq', 'settings', 'firmware'] : s.dac ? ['start', 'firmware'] : ['start']
 }
-const show = view => { state.view = view; build() }
+const show = view => { state.view = view; scrollTo(0, 0); glide() }
 
 function buildBar(open) {
   const s = state, where = s.demo ? 'demoOn' : s.rom ? 'USB20' : live() ? (s.dac.installed ? 'installedState' : 'trial') : s.dac ? 'stockState' : 'offline'
   $('bar').replaceChildren(
     h('h1', {}, 'Fathom'), h('p', {}, t(where)),
-    h('nav', { 'aria-label': t('title') }, open.length > 1 && open.map(key => button(t(key), () => show(key), { id: `view-${key}`, 'aria-current': key === s.view ? 'page' : null })),
+    h('nav', { 'aria-label': t('title') }, open.length > 1 && open.map(key => h('button', { type: 'button', id: `view-${key}`, 'aria-current': key === s.view ? 'page' : null, onclick: () => show(key) }, t(key), key === s.view && h('i', { class: 'mark' }))),
       button(t('language'), () => { lang = lang === 'ru' ? 'en' : 'ru'; remember({ lang }); build() }, { id: 'language', lang: lang === 'ru' ? 'en' : 'ru' })))
 }
 function buildActions() {
@@ -415,14 +437,16 @@ async function choose(i) {
   send()
 }
 
+let told = null
 function startView() {
-  const s = state
-  if (s.busy === 'starting') return [h('h2', {}, t('starting')), h('progress', { max: 1, value: s.progress })]
-  if (!s.link) {
-    return [h('h2', {}, t('connectTitle')), h('p', {}, t(navigator.hid ? 'welcome' : 'noHid')),
-      h('div', { class: 'row' }, navigator.hid && button(t('connect'), run(connect), { class: 'main' }), button(t('demo'), run(startDemo)))]
-  }
-  return s.dac?.state === 'stock' ? [h('h2', {}, t('found')), h('p', {}, t('startTrialWhy')), h('div', { class: 'row' }, button(t('startTrial'), start, { class: 'main' }))] : []
+  const s = state, offer = () => [!s.link && navigator.hid && button(t('connect'), run(connect), { class: 'main' }), !s.link && button(t('demo'), run(startDemo))]
+  const hero = (title, text, ...rest) => h('section', { class: 'hero' }, h('p', { class: 'wordmark', 'aria-hidden': 'true' }, 'Fathom'), h('h2', {}, t(title)), text && h('p', {}, t(text)), rest)
+  const more = () => button(t('how'), () => document.querySelector('.pull').scrollIntoView({ behavior: 'smooth' }), { class: 'more' })
+  if (s.busy === 'starting') return [hero('starting', '', h('progress', { max: 1, value: s.progress }))]
+  if (told?.lang !== lang) told = { lang, nodes: story({ t, number: decimal, actions: () => [navigator.hid && button(t('connect'), run(connect), { class: 'main' }), button(t('demo'), run(startDemo))], repo: REPO }) }
+  if (!s.link) return [hero('heroTitle', 'heroText', h('div', { class: 'row' }, offer()), h('p', { class: 'hint' }, t(navigator.hid ? 'welcome' : 'noHid')), more()), ...told.nodes]
+  if (live()) return [hero('heroTitle', 'heroText', h('div', { class: 'row' }, button(t('toEq'), () => show('eq'), { class: 'main' })), more()), ...told.nodes]
+  return s.dac?.state === 'stock' ? [hero('found', 'startTrialWhy', h('div', { class: 'row' }, button(t('startTrial'), start, { class: 'main' })))] : [hero('heroTitle', '')]
 }
 
 // ---- equalizer -----------------------------------------------------------------------------
@@ -466,8 +490,34 @@ function bandTable() {
     return row
   }))
 }
+const SCALE = 600 // steps of a slider with a logarithmic scale
+const steps = (lo, hi) => ({ to: v => Math.round(SCALE * Math.log(v / lo) / Math.log(hi / lo)), from: x => lo * (hi / lo) ** (x / SCALE) })
+const HZ = steps(20, 20000), Q = steps(10, 0.1)
+// One band with large controls. The pearls and the arrows choose which one.
+function inspector() {
+  const now = () => state.preset.bands[chart.selected], set = changes => changeBand(chart.selected, changes)
+  const title = h('h2'), turn = by => { chart.selected = (chart.selected + by + 10) % 10; refresh() }
+  const shapes = h('div', { class: 'shapes', role: 'radiogroup', 'aria-label': t('type') }, TYPES.map(type => {
+    const b = h('button', { type: 'button', role: 'radio', onclick: () => set({ type, q: type === 'peak' ? 1 : 0.7 }) }, el('svg', { viewBox: '0 0 26 18', 'aria-hidden': 'true' }, el('path', { d: SHAPES[type] })), h('span', {}, t(type)))
+    bindings.push(() => b.setAttribute('aria-checked', now().type === type))
+    return b
+  }))
+  const dial = (key, label, limits, ends, read, write, format) => bind(slider({ label: t(label), limits, ends: ends.map(x => t(x)), format: () => format(now()), input: x => set({ [key]: write(x) }) }), () => read(now()[key]))
+  const gain = dial('db', 'gainOf', [-15, 15, 0.1, 0], ['quieter', 'louder'], v => v, v => v, b => (hasGain(b) ? inDb(b.db) : '–'))
+  bindings.push(() => {
+    title.textContent = `${t('band')} ${chart.selected + 1}, ${t(ZONES[zoneOf(now().hz)]).toLowerCase()}`
+    gain.querySelector('input').disabled = !hasGain(now())
+  })
+  return h('div', { class: 'inspector' },
+    h('div', { class: 'which' }, h('div', {}, title, button('‹', () => turn(-1), { 'aria-label': t('previousBand') }), button('›', () => turn(1), { 'aria-label': t('nextBand') })), shapes),
+    dial('hz', 'frequencyOf', [0, SCALE, 1], ['deeper', 'higher'], HZ.to, x => +HZ.from(x).toPrecision(3), b => chart.readable(b.hz)), gain,
+    dial('q', 'widthOf', [0, SCALE, 1, Q.to(1)], ['narrow', 'wide'], Q.to, x => +Q.from(x).toFixed(2), b => `Q ${decimal(+b.q.toFixed(2))}`))
+}
 function eqView() {
+  chart.host.querySelector('.pullhint')?.remove()
   if (state.auto) return [chart.host, autoPanel()]
+  if (!Number.isInteger(chart.selected)) chart.selected = state.preset.bands.reduce((best, b, i, all) => (Math.abs(b.db) > Math.abs(all[best].db) ? i : best), 0)
+  if (!memory.pulled) chart.host.append(h('p', { class: 'pullhint' }, t('pullHint')))
   const [min, max, stepBy] = LIMITS.pre
   const pre = h('input', { type: 'number', id: 'pre', min, max, step: stepBy, oninput: () => { if (pre.value !== '' && pre.checkValidity()) change({ pre: +pre.value }) } })
   const auto = button(t('auto'), () => change({ pre: roomFor(state.preset) }), { id: 'room', title: t('autoHint') }), note = h('p', { class: 'hint' })
@@ -477,8 +527,9 @@ function eqView() {
     auto.hidden = p.pre === roomFor(p)
     note.textContent = [main >= 0 && rest < p.bands[main].db - 0.05 ? t('shelfNow', inDb(Math.round(10 * rest) / 10), inDb(p.bands[main].db)) : '', state.rate > 200000 ? t('fast') : ''].filter(Boolean).join(' ')
   })
-  return [presetRow(), chart.host, bandTable(),
-    h('div', { class: 'under' }, h('label', { for: 'pre' }, t('pre')), pre, auto, note, h('span', { class: 'space' }),
+  return [presetRow(), chart.host, memory.table ? bandTable() : inspector(),
+    h('div', { class: 'under' }, h('label', { for: 'pre' }, t('pre')), pre, h('span', { class: 'unit' }, t('db', '')), auto, note, h('span', { class: 'space' }),
+      button(t(memory.table ? 'oneBand' : 'allBands'), () => { remember({ table: !memory.table }); build() }, { id: 'table' }),
       button(t('importEq'), importEq), button(t('exportEq'), () => download(`${state.preset.name || 'fathom'}.txt`, formatEq(state.preset), 'text/plain')),
       button(t('share'), run(async () => { await navigator.clipboard.writeText(`${location.origin}${location.pathname}#p=${toLink(state.preset)}`); toast(t('shared')) })),
       button(t('resetEq'), () => change({ bands: [], pre: 0 })))]
@@ -492,8 +543,8 @@ function openAuto() {
   if (live()) state.dac.bypass(false).catch(fail)
   state.auto = { before: state.preset, text: '', note: '', phone: null, measured: null, target: null, low: kept.low ?? 0, high: kept.high ?? 0 }
   if (kept.measured) usePhone(kept.phone, kept.measured)
-  build()
-  $('find')?.focus()
+  glide()
+  setTimeout(() => $('find')?.focus(), 60)
   phones ??= file('phones.txt').then(bytes => parseList(new TextDecoder().decode(bytes))).catch(() => { phones = null; throw new DacError('offline') })
   phones.then(() => { if (state.auto) build() }, fail)
 }
@@ -530,7 +581,7 @@ async function closeAuto(keep) {
     undo.push(before)
     lastEdit = ''
   } else if (fitted) setPreset(before)
-  build()
+  glide()
 }
 // Many earphones have more lows than any target on purpose. One click keeps them.
 function keepLow() {
@@ -679,12 +730,12 @@ const SECTIONS = {
   },
 }
 function settingsView() {
-  return [h('div', { class: 'sections' }, Object.keys(SECTIONS).map(key => h('section', { id: `part-${key}` }, h('h2', {}, t(key)), SECTIONS[key]()))), footer()]
+  return [h('div', { class: 'sections' }, Object.keys(SECTIONS).map(key => h('section', { id: `part-${key}` }, h('h2', {}, t(key)), h('div', { class: 'rows' }, SECTIONS[key]())))), footer()]
 }
 function footer() {
   const s = state
   return h('footer', {}, live() && h('span', { id: 'status' }, status), h('a', { href: REPO }, t('repo')),
-    s.link && button(t('disconnect'), run(async () => { const d = s.link; forgetStore(); drop(); s.demo = null; s.view = 'start'; await d.close(); build() }), { disabled: ['reading', 'writing'].includes(s.busy) }))
+    s.link && button(t('disconnect'), run(async () => { const d = s.link; forgetStore(); drop(); s.demo = null; s.view = 'start'; scrollTo(0, 0); glide(); await d.close() }), { disabled: ['reading', 'writing'].includes(s.busy) }))
 }
 
 // ---- firmware ------------------------------------------------------------------------------
@@ -794,6 +845,7 @@ function build() {
   $('view').className = s.view
   $('view').replaceChildren(...{ start: startView, eq: eqView, settings: settingsView, firmware: firmwareView }[s.view]().filter(Boolean))
   buildActions()
+  document.body.dataset.view = s.view
   $('scene').hidden = s.view !== 'start'
   pearl.show(s.view === 'start')
   if (focus) $(focus)?.focus({ preventScroll: true })
@@ -807,6 +859,7 @@ document.addEventListener('keydown', e => {
   else return
   e.preventDefault()
 })
+addEventListener('scroll', () => { if (state.view === 'start') pearl.dive(clamp(scrollY / innerHeight / 0.8, 0, 1)) }, { passive: true })
 addEventListener('beforeunload', e => { if (state.busy === 'writing') e.preventDefault() })
 
 build()
