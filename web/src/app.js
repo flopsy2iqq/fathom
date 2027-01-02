@@ -36,6 +36,7 @@ const state = {
   slot: 0, presets: [starting('flat'), ...Array(PRESETS - 1).fill(null)], preset: null, saved: true, flat: false, rate: 48000, volume: 0,
   global: { active: 0, light: 0, click1: 1, click2: 0, click3: 0, hold: 0, cap: 0, bassLevel: 2 }, stock: null,
   view: 'start', auto: null, test: null, flash: null, agreed: false, finished: null,
+  goal: 'install', fresh: false, // what the firmware page is for, and whether stock settings go too
   broken: false, // a write failed and the flash was not read since
   updating: false, // the DAC left for the boot ROM
 }
@@ -785,6 +786,9 @@ function firmwareView() {
   const kept = kind === 'unknown' && keptBackup(shelf), locked = busy || !s.agreed
   const restart = main => button(t('reboot'), run(async () => { s.busy = 'leaving'; await s.rom.reboot(); s.busy = '' }), { disabled: busy || s.broken, class: main ? 'main' : '' })
   const now = !s.rom ? 0 : !s.flash ? 1 : !s.finished ? 2 : 3
+  const toStock = s.goal === 'stock', whole = kind && kind !== 'unknown'
+  const goals = h('div', { class: 'goals', role: 'radiogroup', 'aria-label': t('firmware') }, [['install', 'Fathom'], ['stock', t('stockState')]].map(([goal, label]) =>
+    button(label, () => { s.goal = goal; build() }, { id: `goal-${goal}`, role: 'radio', 'aria-checked': String(s.goal === goal), disabled: busy || now === 3 })))
   const body = [
     () => [h('p', { class: 'hint' }, t('step1Text')), h('div', { class: 'row' }, s.dac
       ? button(t('enterUpdate'), run(async () => { s.busy = 'leaving'; s.updating = true; build(); await s.dac.enterUpdate() }), { class: 'main', disabled: busy })
@@ -798,13 +802,14 @@ function firmwareView() {
       if (!s.demo) download(name, bytes)
       toast(t('backupReady', name))
     }), { disabled: busy, class: 'main' }), restart())],
-    () => [h('p', {}, t(`flash${kind[0].toUpperCase()}${kind.slice(1)}`)), kind !== 'unknown' && h('p', { class: 'hint' }, t('step3Text')), h('p', { class: 'hint' }, t('risk')),
+    () => [h('p', {}, t(`flash${kind[0].toUpperCase()}${kind.slice(1)}`)), whole && h('p', { class: 'hint' }, t(!toStock ? 'step3Text' : kind === 'stock' ? 'stockAlready' : 'stockText')),
+      whole && toStock && bind(check({ label: t('fresh'), hint: t('freshHint'), enabled: !busy, input: v => { s.fresh = v; build() } }), () => s.fresh), h('p', { class: 'hint' }, t('risk')),
       bind(check({ label: t('riskAgree'), enabled: !busy, input: v => { s.agreed = v; build() } }), () => s.agreed),
       h('div', { class: 'row' },
-        kind !== 'unknown' && button(t(kind === 'fathom' ? 'update' : 'install'), write('installDone', async (bytes, hash) => install(s.rom, bytes, s.demo ? demoImage() : await file('firmware/fathom-flash.bin'), progress, hash)), { disabled: locked, class: 'main' }),
-        ['fathom', 'interrupted'].includes(kind) && button(t('remove'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, null, progress, hash)), { disabled: locked }),
+        whole && !toStock && button(t(kind === 'fathom' ? 'update' : 'install'), write('installDone', async (bytes, hash) => install(s.rom, bytes, s.demo ? demoImage() : await file('firmware/fathom-flash.bin'), progress, hash)), { disabled: locked, class: 'main' }),
+        whole && toStock && button(t('toStock'), write(s.fresh ? 'freshDone' : 'removeDone', (bytes, hash) => restore(s.rom, bytes, null, progress, hash, s.fresh)), { disabled: locked || kind === 'stock' && !s.fresh, class: 'main' }),
         kept && sameUnit(s.flash.bytes, kept) && button(t('restoreKept'), write('removeDone', (bytes, hash) => restore(s.rom, bytes, kept, progress, hash)), { disabled: locked, class: 'main' }),
-        button(t('restoreFile'), run(async () => {
+        (toStock && !s.fresh || !whole) && button(t('restoreFile'), run(async () => {
           const chosen = await openFile('.bin'), saved = new Uint8Array(await chosen.arrayBuffer())
           if (await inspect(saved, s.demo ? await demoHash() : undefined) !== 'stock') { s.message = t('backupBad'); return build() }
           await write('removeDone', (bytes, hash) => restore(s.rom, bytes, saved, progress, hash))()
@@ -812,10 +817,10 @@ function firmwareView() {
     () => [h('p', { class: 'say' }, t(s.finished)), h('div', { class: 'row' }, restart(true))],
   ][now]
   return [h('section', { class: 'steady' }, [
-    h('h2', {}, t('firmware')), now ? null : h('p', {}, t('fwIntro')),
+    h('h2', {}, t('firmware')), goals, now ? null : h('p', {}, t(toStock ? 'stockText' : 'fwIntro')),
     s.broken && !s.flash && !s.message && !busy ? h('p', { class: 'error', role: 'alert' }, t('e_halfway')) : null,
     live() && !s.dac.installed ? h('div', { class: 'offer' }, h('p', {}, t('fwTrialText')), button(t('stopTrial'), run(async () => { forgetStore(); await s.dac.stop(); build() }))) : null,
-    h('ol', { class: 'steps' }, ['step1', 'step2', 'step3', 'step4'].map((title, i) => h('li', { class: i < now ? 'done' : i === now ? 'now' : '', 'aria-current': i === now ? 'step' : null }, h('h3', {}, t(title)), i === now && body()))),
+    h('ol', { class: 'steps' }, ['step1', 'step2', toStock ? 'step3Stock' : 'step3', 'step4'].map((title, i) => h('li', { class: i < now ? 'done' : i === now ? 'now' : '', 'aria-current': i === now ? 'step' : null }, h('h3', {}, t(title)), i === now && body()))),
     busy && s.busy !== 'starting' ? h('div', { class: 'work' }, h('p', { role: 'status' }, t(s.busy === 'writing' ? 'writing' : s.busy === 'reading' ? 'reading' : 'working')), h('progress', { max: 1, value: s.progress })) : null,
     h('h3', {}, t('trouble')), h('p', { class: 'hint' }, t('bypassTip')),
   ]), footer()]

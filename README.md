@@ -75,7 +75,8 @@ What the installer does to keep that risk small:
 | --- | --- |
 | You only tried it | Unplug the DAC |
 | Installed, and you want stock once, or the DAC does not show up at all | Hold **Play** while you plug in the DAC |
-| Installed, and you want stock for good | **Firmware**, restart for updating, save a backup, then **Remove Fathom**. The stock code returns byte for byte |
+| Installed, and you want stock for good | **Firmware**, choose **Stock firmware**, restart for updating, save a backup, then **Return to stock**. The stock code returns byte for byte |
+| You are selling the DAC or giving it away | The same, with **Reset the stock settings too**. The stock equalizer, volume and switches go back to their defaults |
 | You also want your old stock settings | **Restore from a backup** with the file you saved |
 | The DAC shows up as `USB20` by itself | Its code is damaged and it has entered recovery mode. Connect it on the page, read the flash in step 2 and restore your backup |
 

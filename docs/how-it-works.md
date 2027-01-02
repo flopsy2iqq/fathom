@@ -63,6 +63,8 @@ Key reports and answers leave through one buffer of endpoint 6, and the stock co
 | `0x14600` | 8 bytes: `lui t0,0x48020; jr t0` instead of the main loop hook |
 | `0x20000` | loader, then the code with its length and checksum |
 | `0x24000`, `0x25000` | two copies of the presets, written in turn |
+| `0x37000` | data of the single DAC, never written |
+| `0x38000`, `0x393b8` | settings of the stock firmware: equalizer and volume, then switches. It starts with its defaults when it finds them erased |
 
 Stock 0.6 fills `0x1f170`–`0x36fff` with zeros. The loader first puts the stock instructions back into RAM. It then checks that Play is not held and that the checksum fits, copies the code and installs the main loop jump. In every other case plain stock firmware runs. During the start the presets are read from the mapped flash. The stock flash reader at `0x4720` sends commands to the chip, and until it returns no code can run from flash. The interrupt table and the USB handlers are there, so an interrupt during such a read can hang the DAC. Version 0.1.0 read its presets that way, and a DAC with saved presets vanished from USB at its next start. Later, before and after a save, the stock reader is used, because the data cache keeps old contents of the mapped flash after a write. The loader also adds Next and Previous Track to the HID descriptor in RAM, in place of an unused report.
 

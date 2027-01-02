@@ -7,6 +7,7 @@ export const FLASH_SIZE = 0x40000
 const BASE = 0x48000000, BLOCK = 256, SECTOR = 4096, REPORT = 512, MAGIC = 0x58585542
 const HELLO = 0x110, ERASE = 0x120, WRITE = 0x121, READ = 0x122, NEXT = 0x123, REBOOT = 0x124
 const STOCK_END = 0x1f170, HOOK = 0x14600, IMAGE = 0x20000, IMAGE_END = 0x24000, OWN_END = 0x26000
+const SETTINGS = 0x38000, SETTINGS_END = 0x3a000
 const HOOK_STOCK = [0x8b, 0xe7, 0x1f, 0x8e, 0xb1, 0xc3, 0x41, 0x11]
 const HOOK_FATHOM = [0xb7, 0x02, 0x02, 0x48, 0x67, 0x80, 0x02, 0x00] // lui t0,0x48020; jr t0
 // SHA-256 of the stock 0.6 code. Anything else is refused.
@@ -136,6 +137,14 @@ export function withoutFathom(flash) {
   return out
 }
 
+// The stock firmware keeps its equalizer, volume and switches in these two sectors and nowhere else.
+// When it finds them erased, it starts with its own defaults: ten flat bands and a volume of -12 dB.
+export function withoutSettings(flash) {
+  const out = flash.slice()
+  out.fill(0xff, SETTINGS, SETTINGS_END)
+  return out
+}
+
 // The sector at 0x37000 belongs to the single DAC and nothing here writes it. The code before it is
 // checked by its hash, and the settings behind it change in use.
 export const sameUnit = (flash, saved) => same(flash.subarray(0x37000, 0x38000), saved.subarray(0x37000, 0x38000))
@@ -171,9 +180,11 @@ export async function install(rom, current, image, progress = () => {}, known) {
   if (await inspect(current, known) === 'unknown') throw new DacError('unsupported')
   return change(rom, current, withFathom(current, image), true, progress)
 }
-// Back to stock. With the owner's backup every byte returns, settings included.
-export async function restore(rom, current, saved, progress = () => {}, known) {
+// Back to stock. With the owner's backup every byte returns, settings included. `fresh` resets the
+// stock settings as well, for a DAC that gets a new owner.
+export async function restore(rom, current, saved, progress = () => {}, known, fresh = false) {
   rom.wrote = false
   if (saved ? await inspect(saved, known) !== 'stock' || !sameUnit(current, saved) : await inspect(current, known) === 'unknown') throw new DacError('unsupported')
-  return change(rom, current, saved ?? withoutFathom(current), false, progress)
+  const target = saved ?? withoutFathom(current)
+  return change(rom, current, fresh ? withoutSettings(target) : target, false, progress)
 }

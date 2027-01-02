@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { Dac } from '../src/dac.js'
 import { clean, pack } from '../src/dsp.js'
 import { FakeDac } from '../src/fake.js'
-import { Rom, backup, inspect, install, keepBackup, keptBackup, restore, sameUnit, sha256, withFathom, withoutFathom, STOCK_06 } from '../src/rom.js'
+import { Rom, backup, inspect, install, keepBackup, keptBackup, restore, sameUnit, sha256, withFathom, withoutFathom, withoutSettings, STOCK_06 } from '../src/rom.js'
 
 const image = (fill = 7) => {
   const a = new Uint8Array(0x3000).fill(fill), d = new DataView(a.buffer)
@@ -173,6 +173,27 @@ test('a backup restores changed settings too', async () => {
   fake.flash[0x38010] = 1
   await restore(rom, await backup(rom), saved, undefined, k)
   assert.deepEqual(fake.flash, saved)
+})
+
+test('a return to stock can reset the stock settings for a new owner', async () => {
+  const original = FakeDac.blankFlash(), k = await known(original)
+  original.fill(0x55, 0x37000, 0x37040) // belongs to this one DAC
+  original.fill(2, 0x38000, 0x38bb8)
+  original.fill(2, 0x393b8, 0x393e0)
+  for (const before of [withFathom(original, image()), original]) {
+    const fake = new FakeDac(before.slice())
+    fake.flash.fill(7, 0x24000, 0x24b00 * (before !== original))
+    const rom = await atRom(fake), found = await backup(rom)
+    await restore(rom, found, null, undefined, k, true)
+    assert.equal(await inspect(fake.flash, k), 'stock')
+    assert.deepEqual(fake.flash, withoutSettings(original))
+    assert.ok(fake.flash.subarray(0x38000, 0x3a000).every(x => x === 0xff))
+    assert.deepEqual(fake.flash.slice(0, 0x38000), original.slice(0, 0x38000))
+  }
+  // Without the wish they stay.
+  const fake = new FakeDac(withFathom(original, image())), rom = await atRom(fake)
+  await restore(rom, await backup(rom), null, undefined, k)
+  assert.deepEqual(fake.flash, original)
 })
 
 test('update keeps presets and replaces the image', async () => {
